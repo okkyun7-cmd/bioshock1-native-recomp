@@ -52,11 +52,13 @@ if not main_android_h.exists():
 # Provide link-stub src/base/fiber_android.cpp (librexbase.so is NOT shipped; APK keeps its original librexbase.so)
 fiber_cpp = sdk_dir / "src/base/fiber_android.cpp"
 if not fiber_cpp.exists():
-    fiber_inc = "#include <rex/platform/fiber.h>"
-    for f in (sdk_dir / "include").rglob("*fiber*.h"):
-        rel = f.relative_to(sdk_dir / "include").as_posix()
-        fiber_inc = f"#include <{rel}>"
-        break
+    fiber_inc = None
+    for f in (sdk_dir / "include").rglob("*.h"):
+        if "ConvertCurrentThread" in f.read_text(encoding="utf-8", errors="ignore"):
+            rel = f.relative_to(sdk_dir / "include").as_posix()
+            fiber_inc = f"#include <{rel}>"
+            break
+    assert fiber_inc, "Could not find header declaring Fiber::ConvertCurrentThread!"
     fiber_cpp.write_text(
         f"""{fiber_inc}
 namespace rex::platform {{
