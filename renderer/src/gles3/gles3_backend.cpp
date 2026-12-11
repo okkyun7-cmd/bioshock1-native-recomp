@@ -1547,12 +1547,35 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
     std::fprintf(
         fp,
         "DRAW #%u prim=%u idx=%u rect=%d ci0=0x%x(fmt=0x%x) bc0=0x%08x dc=0x%08x st=%08x cm=0x%x "
-        "vte=0x%x dOnly=%d vs=%016llx ps=%016llx\n",
+        "vte=0x%x dOnly=%d tgt=%ux%u vs=%016llx ps=%016llx\n",
         diagDrawIdx_, primitive, indexCount, rectangles ? 1 : 0, colorInfos[0],
         primaryColor ? static_cast<unsigned>(primaryColor->internalFormat) : 0u,
         blendControls[0], depthControl, stencilRef, colorMask, vteFlags, depthOnly ? 1 : 0,
+        targetW, targetH,
         static_cast<unsigned long long>(vs->hash),
         static_cast<unsigned long long>(psH ? ps->hash : 0ull));
+    if (psH && ps &&
+        (ps->hash == 0xcce4f2df44403080ULL || ps->hash == 0x34638f4154c86120ULL ||
+         ps->hash == 0x7d3985beb6fb79aeULL || ps->hash == 0x4b814381f6612e03ULL ||
+         ps->hash == 0xe590a2bd9dcc402cULL)) {
+      char spath[256];
+      std::snprintf(spath, sizeof(spath),
+                    "/sdcard/Android/data/com.bioshock1.recomp/files/bs1_ps_%016llx.glsl",
+                    static_cast<unsigned long long>(ps->hash));
+      if (FILE* sf = std::fopen(spath, "wb")) {
+        std::fwrite(ps->glslSource.data(), 1, ps->glslSource.size(), sf);
+        std::fclose(sf);
+      }
+      if (vs->hash == 0x9369a512ee2b0b26ULL) {
+        std::snprintf(spath, sizeof(spath),
+                      "/sdcard/Android/data/com.bioshock1.recomp/files/bs1_vs_%016llx.glsl",
+                      static_cast<unsigned long long>(vs->hash));
+        if (FILE* sf = std::fopen(spath, "wb")) {
+          std::fwrite(vs->glslSource.data(), 1, vs->glslSource.size(), sf);
+          std::fclose(sf);
+        }
+      }
+    }
     if (psH) {
       for (const XenosGlsl::TextureFetch& fetch : ps->textureFetches) {
         if (fetch.slot >= 32u) continue;
@@ -2428,6 +2451,55 @@ bool Gles3Backend::ExecuteResolve(const uint32_t* regs) {
             glCopyImageSubData(srcTex, GL_TEXTURE_2D, 0, srcX0, srcY0, 0,
                                dst->tex, GL_TEXTURE_2D, 0, 0, 0, 0,
                                static_cast<GLsizei>(hostW), static_cast<GLsizei>(hostH), 1);
+          }
+          if (diagFile_ && !fromDepth && hostW >= 480u && hostH >= 240u &&
+              (frameResolves_ <= 14u || frameResolves_ >= 34u)) {
+            const uint32_t rw = dst->width;
+            const uint32_t rh = dst->height;
+            std::vector<float> pix(static_cast<size_t>(rw) * rh * 4u, 0.0f);
+            UnbindTexturesMatching(dst->tex);
+            drawFboBound_ = false;
+            stateDirty_ = true;
+            glBindFramebuffer(GL_FRAMEBUFFER, resolveFbo_);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, dst->tex, 0);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
+            glReadBuffer(GL_COLOR_ATTACHMENT0);
+            glReadPixels(0, 0, static_cast<GLsizei>(rw), static_cast<GLsizei>(rh),
+                         GL_RGBA, GL_FLOAT, pix.data());
+            const float sc = (expBias == 0) ? 1.0f : std::ldexp(1.0f, expBias);
+            float mn = 1e30f, mx = -1e30f;
+            uint32_t nNeg = 0, nNan = 0, nInf = 0;
+            std::vector<uint8_t> rgb(static_cast<size_t>(rw) * rh * 3u);
+            for (size_t i = 0; i < static_cast<size_t>(rw) * rh; ++i) {
+              for (int c = 0; c < 3; ++c) {
+                float v = pix[i * 4u + c];
+                if (std::isnan(v)) { ++nNan; v = 0.0f; }
+                else if (std::isinf(v)) { ++nInf; v = 0.0f; }
+                else {
+                  if (v < 0.0f) ++nNeg;
+                  if (v < mn) mn = v;
+                  if (v > mx) mx = v;
+                }
+                float s = std::max(0.0f, v * sc);
+                // Simple Reinhard + gamma for visual inspection of HDR resolves
+                float d = (dstFmt == GL_RGBA16F) ? (s / (1.0f + s)) : std::min(1.0f, s);
+                d = std::pow(std::clamp(d, 0.0f, 1.0f), 1.0f / 2.2f);
+                rgb[i * 3u + c] = static_cast<uint8_t>(std::lround(d * 255.0f));
+              }
+            }
+            std::fprintf(static_cast<FILE*>(diagFile_),
+                         "  RES-PIX #%u dst=%ux%u(host=%ux%u g=%ux%u) sc=%.4f min=%.3f max=%.3f neg=%u nan=%u inf=%u\n",
+                         frameResolves_, rw, rh, hostW, hostH, dst->guestWidth, dst->guestHeight,
+                         sc, mn, mx, nNeg, nNan, nInf);
+            char ppath[256];
+            std::snprintf(ppath, sizeof(ppath),
+                          "/sdcard/Android/data/com.bioshock1.recomp/files/bs1_res_%02u.ppm",
+                          frameResolves_);
+            if (FILE* pf = std::fopen(ppath, "wb")) {
+              std::fprintf(pf, "P6\n%u %u\n255\n", rw, rh);
+              std::fwrite(rgb.data(), 1, rgb.size(), pf);
+              std::fclose(pf);
+            }
           }
           didAny = true;
           }

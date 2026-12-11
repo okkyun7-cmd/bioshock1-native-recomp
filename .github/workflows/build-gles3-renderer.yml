@@ -1,4 +1,4 @@
-name: Build Custom GLES3 Renderer and Audio Fix (arm64-v8a)
+name: Build Custom GLES3 Renderer (arm64-v8a)
 
 on:
   push:
@@ -13,10 +13,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install build tools (ninja)
+      - name: Clone rexglue-sdk v0.11.0 headers
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ninja-build
+          git clone --depth 1 --branch v0.11.0 https://github.com/rexglue/rexglue-sdk.git /tmp/rexglue-sdk
+          sed -i '/kX11,/a\    kAndroid,' /tmp/rexglue-sdk/include/rex/platform/native_window.h
 
       - name: Locate or install Android NDK (r30 / r29 / r28)
         id: ndk
@@ -35,57 +35,7 @@ jobs:
           if [ -z "$NDK_DIR" ] && [ -n "${ANDROID_NDK_LATEST_HOME:-}" ]; then
             NDK_DIR="$ANDROID_NDK_LATEST_HOME"
           fi
-          echo "Using NDK: $NDK_DIR"
           echo "ndk_dir=$NDK_DIR" >> "$GITHUB_OUTPUT"
-          "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang++" --version
-
-      - name: Clone and patch rexglue-sdk v0.11.0
-        run: |
-          set -euo pipefail
-          git clone --depth 1 --branch v0.11.0 --recurse-submodules --shallow-submodules \
-            https://github.com/rexglue/rexglue-sdk.git /tmp/rexglue-sdk
-          python3 scripts/ci_patch_rexglue_audio.py /tmp/rexglue-sdk
-
-      - name: Build librexkernel.so, librexapu.so, librexapu-sdl3.so
-        run: |
-          set -euo pipefail
-          NDK="${{ steps.ndk.outputs.ndk_dir }}"
-          TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          STRIP="$TC/llvm-strip"
-          READELF="$TC/llvm-readelf"
-
-          mkdir -p /tmp/vma
-          touch /tmp/vma/vk_mem_alloc.h
-
-          cmake -S /tmp/rexglue-sdk -B /tmp/rex-build -G Ninja \
-            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
-            -DANDROID_ABI=arm64-v8a \
-            -DANDROID_PLATFORM=android-28 \
-            -DANDROID_STL=c++_shared \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DBUILD_SHARED_LIBS=ON \
-            -DREXGLUE_ENABLE_TRACY=OFF \
-            -DREXGLUE_BUILD_TESTS=OFF \
-            -DREXGLUE_BUILD_TOOLS=OFF \
-            -DREXGLUE_VMA_INCLUDE_DIR=/tmp/vma \
-            -DCMAKE_C_FLAGS="-march=armv8.2-a+fp16+dotprod+crc -DREX_HOST_ALLOC_SANITIZED=1" \
-            -DCMAKE_CXX_FLAGS="-march=armv8.2-a+fp16+dotprod+crc -DREX_HOST_ALLOC_SANITIZED=1"
-
-          cmake --build /tmp/rex-build --target rexkernel rexapu rexapu-sdl3 -j"$(nproc)"
-
-          mkdir -p /tmp/out_libs
-          for lib in librexkernel.so librexapu.so librexapu-sdl3.so; do
-            SRC=$(find /tmp/rexglue-sdk/out /tmp/rex-build -name "$lib" -type f 2>/dev/null | head -n 1)
-            test -n "$SRC"
-            cp "$SRC" "/tmp/out_libs/$lib"
-            "$STRIP" --strip-unneeded "/tmp/out_libs/$lib"
-            echo "=== $lib ==="
-            ls -lh "/tmp/out_libs/$lib"
-            "$READELF" -d "/tmp/out_libs/$lib" | grep -E "SONAME|NEEDED"
-          done
-          strings /tmp/out_libs/librexkernel.so | grep -E "BS1-AUDIO|APU-RECOVER|APU-WORKER" | head -n 10
-          strings /tmp/out_libs/librexapu.so | grep -E "BS1-AUDIO" | head -n 5
-          strings /tmp/out_libs/librexapu-sdl3.so | grep -E "AAudioStream_getState|setFramesPerDataCallback" | head -n 5
 
       - name: Build librexgpu-xenos-custom.so
         run: |
@@ -94,7 +44,6 @@ jobs:
           CXX="$TC/aarch64-linux-android28-clang++"
           CC="$TC/aarch64-linux-android28-clang"
           STRIP="$TC/llvm-strip"
-          READELF="$TC/llvm-readelf"
 
           mkdir -p /tmp/build/stubs /tmp/build/obj /tmp/build/gen/rex
           cat > /tmp/build/gen/rex/version.h << 'EOF'
@@ -133,7 +82,6 @@ jobs:
           for s in "${SRCS[@]}"; do
             base=$(basename "$s" .cpp)
             obj="/tmp/build/obj/${base}.o"
-            echo "Compiling $s..."
             "$CXX" "${CXXFLAGS[@]}" -c "$s" -o "$obj" &
             PIDS+=($!)
             OBJS+=("$obj")
@@ -142,7 +90,6 @@ jobs:
             wait "$pid"
           done
 
-          echo "Linking librexgpu-xenos-custom.so..."
           "$CXX" -shared \
             -Wl,-soname,librexgpu-xenos-custom.so \
             -Wl,--unresolved-symbols=ignore-all \
@@ -151,14 +98,13 @@ jobs:
             -Wl,--as-needed \
             "${OBJS[@]}" \
             -lEGL -lGLESv3 -landroid -llog -lm -lc++_shared \
-            -o /tmp/out_libs/librexgpu-xenos-custom.so
+            -o /tmp/build/librexgpu-xenos-custom.so
 
-          "$STRIP" --strip-unneeded /tmp/out_libs/librexgpu-xenos-custom.so
-          ls -lh /tmp/out_libs/librexgpu-xenos-custom.so
-          "$READELF" -d /tmp/out_libs/librexgpu-xenos-custom.so | grep -E "SONAME|NEEDED"
+          "$STRIP" --strip-unneeded /tmp/build/librexgpu-xenos-custom.so
+          ls -lh /tmp/build/librexgpu-xenos-custom.so
 
-      - name: Upload patched Android native libraries
+      - name: Upload librexgpu-xenos-custom.so
         uses: actions/upload-artifact@v4
         with:
-          name: bs1-patched-libs
-          path: /tmp/out_libs/*.so
+          name: librexgpu-xenos-custom
+          path: /tmp/build/librexgpu-xenos-custom.so
