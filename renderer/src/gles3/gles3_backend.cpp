@@ -930,6 +930,41 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
     ++boundDepth->drawGen;
   }
 
+  // Emulate Xenos unified EDRAM clear aliasing between color formats and D24S8 depth-unit fast
+  // clears: BioShock 1 (XDK 5426) clears its 1280x720 RGBA8 shadow-mask buffer at edramBase=0x0
+  // using either the start-of-frame RGBA16F clear at ed=0x0 or a depth-only D24S8 fullscreen rect
+  // (RB_MODECONTROL=kDepth, Z_ALWAYS+Z_WRITE, stencilRef=0) targeting edramBase=0x0. Without
+  // clearing the aliased GL_RGBA8 ColorTarget, frame N-1's tonemapped scene + HUD persists into
+  // frame N's additive shadow mask, causing 1-0-1-0 every-other-frame light strobing & RGB artifacts.
+  if (isRectClear) {
+    const uint32_t expectedPitch = (msaa == 2u) ? (pitch * 2u) : pitch;
+    GLuint clearedTex[4] = {};
+    uint32_t clearedCount = 0u;
+    if (depthOnly) {
+      const bool fullDepthOverwrite = ((depthControl & 0x76u) == 0x76u);
+      const uint32_t stRef = regs[kRegStencilRefMask] & 0xFFu;
+      if (fullDepthOverwrite && stRef == 0u) {
+        clearedCount = resources_.ClearAliasedColorTargetsAt(
+            depthInfo & 0xFFFu, expectedPitch, 0u, /*onlyRgba8=*/true, clearedTex, 4u);
+      }
+    } else if (primaryColor && (colorMask & 0xFu) == 0xFu) {
+      clearedCount = resources_.ClearAliasedColorTargetsAt(
+          primaryColor->edramBase, primaryColor->pitch, primaryColor->tex,
+          /*onlyRgba8=*/false, clearedTex, 4u);
+    }
+    for (uint32_t ci = 0; ci < clearedCount; ++ci) {
+      UnbindTexturesMatching(clearedTex[ci]);
+    }
+    static std::atomic<uint32_t> s_aliasClearLogs{0};
+    if (clearedCount > 0u && s_aliasClearLogs.fetch_add(1, std::memory_order_relaxed) < 8u) {
+      GLESLOG("BS1-ALIAS-CLEAR: dOnly=%d mode=%u ci0=0x%x di=0x%x surf=0x%x(p=%u m=%u->%u) "
+              "dc=0x%08x st=0x%08x cm=0x%x cleared=%u",
+              depthOnly ? 1 : 0, modeControl & 7u, colorInfos[0], depthInfo, surfaceInfo,
+              pitch, msaa, expectedPitch, depthControl, regs[kRegStencilRefMask], colorMask,
+              clearedCount);
+    }
+  }
+
   // Flush any deferred 3D refraction resolve the moment a 2D / post-process / Depth-of-Field / UI
   // color draw (!is3DColorDraw, i.e. depth-test disabled) or a color target switch arrives.
   // Depth/stencil-only draws (depthOnly) do not touch colorTex[0], so keep pendingResolve_
@@ -2476,10 +2511,17 @@ bool Gles3Backend::ExecuteResolve(const uint32_t* regs) {
     return static_cast<float>(raw24) / 16777215.0f;
   };
 
-  const Gles3Resources::ColorTarget* clearCt =
-      colorClear ? resources_.ColorTargetFor(colorInfos[0], surfaceInfo) : nullptr;
-  const Gles3Resources::DepthTarget* clearDt =
-      depthClear ? resources_.DepthTargetFor(depthInfo, surfaceInfo) : nullptr;
+  const uint32_t clearMsaa = (surfaceInfo >> 16) & 3u;
+  const Gles3Resources::ColorTarget* clearCt = nullptr;
+  if (colorClear) {
+    clearCt = resources_.PrimaryColorTargetAt(colorInfos[0], pitch, clearMsaa);
+    if (!clearCt) clearCt = resources_.ColorTargetFor(colorInfos[0], surfaceInfo);
+  }
+  const Gles3Resources::DepthTarget* clearDt = nullptr;
+  if (depthClear) {
+    clearDt = resources_.PrimaryDepthTargetAt(depthInfo, pitch, clearMsaa);
+    if (!clearDt) clearDt = resources_.DepthTargetFor(depthInfo, surfaceInfo);
+  }
   if (clearCt && !clearCt->tex) clearCt = nullptr;
   if (clearDt && !clearDt->tex) clearDt = nullptr;
 

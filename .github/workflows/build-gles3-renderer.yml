@@ -1,0 +1,104 @@
+name: Build Custom GLES3 Renderer (arm64-v8a)
+
+on:
+  push:
+    branches:
+      - fix/gles3-edram-alias-clear
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Clone rexglue-sdk v0.11.0 headers
+        run: |
+          git clone --depth 1 --branch v0.11.0 https://github.com/rexglue/rexglue-sdk.git /tmp/rexglue-sdk
+
+      - name: Locate or install Android NDK (r30 / r29 / r28)
+        id: ndk
+        run: |
+          NDK_DIR=""
+          for ver in r30 r29 r28c; do
+            URL="https://dl.google.com/android/repository/android-ndk-${ver}-linux.zip"
+            if curl -fsI "$URL" >/dev/null 2>&1; then
+              echo "Downloading NDK ${ver}..."
+              curl -fsSL "$URL" -o /tmp/ndk.zip
+              unzip -q /tmp/ndk.zip -d /tmp/ndk
+              NDK_DIR=$(find /tmp/ndk -maxdepth 1 -mindepth 1 -type d | head -n 1)
+              break
+            fi
+          done
+          if [ -z "$NDK_DIR" ] && [ -n "${ANDROID_NDK_LATEST_HOME:-}" ]; then
+            NDK_DIR="$ANDROID_NDK_LATEST_HOME"
+          fi
+          echo "Using NDK: $NDK_DIR"
+          echo "ndk_dir=$NDK_DIR" >> "$GITHUB_OUTPUT"
+          "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang++" --version
+
+      - name: Build librexgpu-xenos-custom.so
+        run: |
+          set -euo pipefail
+          TC="${{ steps.ndk.outputs.ndk_dir }}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CXX="$TC/aarch64-linux-android28-clang++"
+          CC="$TC/aarch64-linux-android28-clang"
+          STRIP="$TC/llvm-strip"
+          READELF="$TC/llvm-readelf"
+
+          mkdir -p /tmp/build/stubs /tmp/build/obj
+          echo "" > /tmp/build/stubs/empty.c
+          "$CC" -shared -Wl,-soname,librexgpu.so /tmp/build/stubs/empty.c -o /tmp/build/stubs/librexgpu.so
+          "$CC" -shared -Wl,-soname,librexbase.so /tmp/build/stubs/empty.c -o /tmp/build/stubs/librexbase.so
+
+          CXXFLAGS=(
+            -std=c++23 -O3 -DNDEBUG
+            -march=armv8.2-a+fp16+dotprod+crc
+            -fPIC -fvisibility=hidden -fvisibility-inlines-hidden
+            -D__ANDROID__
+            -DREXGLUE_BUILD_IDENTITY=\"0.11.0\"
+            -Irenderer/src
+            -I/tmp/rexglue-sdk/include
+          )
+
+          SRCS=(
+            renderer/src/gles3/xenos_glsl.cpp
+            renderer/src/gles3/gles3_shaders.cpp
+            renderer/src/gles3/gles3_resources.cpp
+            renderer/src/gles3/gles3_backend.cpp
+            renderer/src/gles3/android_custom_driver.cpp
+            renderer/src/custom_provider.cpp
+          )
+
+          OBJS=()
+          for s in "${SRCS[@]}"; do
+            base=$(basename "$s" .cpp)
+            obj="/tmp/build/obj/${base}.o"
+            echo "Compiling $s..."
+            "$CXX" "${CXXFLAGS[@]}" -c "$s" -o "$obj" &
+            OBJS+=("$obj")
+          done
+          wait
+
+          echo "Linking librexgpu-xenos-custom.so..."
+          "$CXX" -shared \
+            -Wl,-soname,librexgpu-xenos-custom.so \
+            -Wl,--unresolved-symbols=ignore-all \
+            -Wl,--no-as-needed \
+            -L/tmp/build/stubs -lrexgpu -lrexbase \
+            -Wl,--as-needed \
+            "${OBJS[@]}" \
+            -lEGL -lGLESv3 -landroid -llog -lm -lc++_shared \
+            -o /tmp/build/librexgpu-xenos-custom.so
+
+          "$STRIP" --strip-unneeded /tmp/build/librexgpu-xenos-custom.so
+          ls -lh /tmp/build/librexgpu-xenos-custom.so
+          "$READELF" -d /tmp/build/librexgpu-xenos-custom.so | grep NEEDED
+          "$READELF" --dyn-syms -W /tmp/build/librexgpu-xenos-custom.so | grep -E "GLOBAL|WEAK" | grep -v " UND "
+
+      - name: Upload librexgpu-xenos-custom.so
+        uses: actions/upload-artifact@v4
+        with:
+          name: librexgpu-xenos-custom
+          path: /tmp/build/librexgpu-xenos-custom.so

@@ -150,6 +150,9 @@ class Gles3Resources final : public rex::IPhysicalWriteListener {
   const DepthTarget* DepthTargetFor(uint32_t depthInfo, uint32_t surfaceInfo);
   const DepthTarget* PrimaryDepthTargetAt(uint32_t depthInfo, uint32_t pitch, uint32_t msaa) const;
   const DepthTarget* LatestDepthTargetAt(uint32_t depthInfo) const;
+  uint32_t ClearAliasedColorTargetsAt(uint32_t edramBase, uint32_t expectedPitch,
+                                      GLuint excludeTex, bool onlyRgba8,
+                                      GLuint* clearedOut = nullptr, uint32_t maxOut = 0);
 
   Resolved* ResolvedFor(uint32_t base, uint32_t width, uint32_t height, GLenum internalFormat,
                         bool isDepth);

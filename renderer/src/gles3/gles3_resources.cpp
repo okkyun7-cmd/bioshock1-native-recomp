@@ -1432,6 +1432,24 @@ const Gles3Resources::DepthTarget* Gles3Resources::LatestDepthTargetAt(uint32_t 
   return best;
 }
 
+uint32_t Gles3Resources::ClearAliasedColorTargetsAt(uint32_t edramBase, uint32_t expectedPitch,
+                                                    GLuint excludeTex, bool onlyRgba8,
+                                                    GLuint* clearedOut, uint32_t maxOut) {
+  if (expectedPitch == 0u) return 0u;
+  const uint32_t base = edramBase & 0xFFFu;
+  uint32_t count = 0u;
+  for (auto& [k, ct] : colorTargets_) {
+    if (!ct.tex || ct.tex == excludeTex) continue;
+    if (ct.edramBase != base || ct.msaa != 0u || ct.pitch != expectedPitch) continue;
+    if (onlyRgba8 && ct.internalFormat != GL_RGBA8) continue;
+    ClearColorTextureZero(ct.tex);
+    ++ct.drawGen;
+    if (clearedOut && count < maxOut) clearedOut[count] = ct.tex;
+    ++count;
+  }
+  return count;
+}
+
 Gles3Resources::Resolved* Gles3Resources::ResolvedFor(uint32_t base, uint32_t width,
                                                       uint32_t height, GLenum internalFormat,
                                                       bool isDepth) {
