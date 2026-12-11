@@ -43,6 +43,24 @@ if "kAndroid" not in nw_txt:
     nw.write_text(nw_txt, encoding="utf-8", newline="\n")
     print("Added kAndroid to native_window.h")
 
+# Provide link-stub src/base/fiber_android.cpp (librexbase.so is NOT shipped; APK keeps its original librexbase.so)
+fiber_cpp = sdk_dir / "src/base/fiber_android.cpp"
+if not fiber_cpp.exists():
+    fiber_cpp.write_text(
+        """#include <rex/platform/fiber.h>
+namespace rex::platform {
+Fiber* Fiber::ConvertCurrentThread() { return nullptr; }
+Fiber* Fiber::Create(size_t, void (*)(void*), void*) { return nullptr; }
+void Fiber::Destroy() {}
+void Fiber::SwitchTo(Fiber*) {}
+Fiber* Fiber::GetCurrent() { return nullptr; }
+}  // namespace rex::platform
+""",
+        encoding="utf-8",
+        newline="\n",
+    )
+    print("Created stub src/base/fiber_android.cpp for link-time rexbase resolution")
+
 # Extend XAudio2 deadlock recovery in xboxkrnl_threading.cpp to handle BOTH:
 #   World  (545407D8): trigger=0x82b2cd90, reply=0x82b2cd80, stop=0x82b2cd5c
 #   Korea  (54540822): trigger=0x82b2cdb0, reply=0x82b2cda0, stop=0x82b2cd7c
