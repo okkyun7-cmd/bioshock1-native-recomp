@@ -825,8 +825,12 @@ struct Translator {
                        kComponents[(srcSwizzle >> 2) & 3u]);
       if (opcode == 24) {
         usesTexLod = true;
-        MarkTempRead(srcR, 1u);
-        Line(Format("textureLodVal = r[%u].x;", srcR));
+        if (useDirectInput) directPvMask |= (1u << srcR);
+        else texCoordGprMask |= (1u << srcR);
+        MarkTempRead(srcR, static_cast<uint8_t>(1u << (srcSwizzle & 3u)));
+        Line(Format("textureLodVal = %s.%c;",
+                    useDirectInput ? Format("p_v%u", srcR).c_str() : Format("r[%u]", srcR).c_str(),
+                    kComponents[srcSwizzle & 3u]));
       } else if (opcode == 17) {
         usesFetched = true;
         Line("fetched = vec4(0.0);");
@@ -1573,7 +1577,7 @@ void SetVertexTextureBuffers(bool enabled) { g_vertexTextureBuffers = enabled; }
 bool VertexTextureBuffers() { return g_vertexTextureBuffers; }
 
 uint64_t Version() {
-  static const char* const tag = "bs1-xenos-glsl-es320-v18-adreno-fma-opt";
+  static const char* const tag = "bs1-xenos-glsl-es320-v19-cube-fix";
   uint64_t hash = 14695981039346656037ULL;
   for (const char* p = tag; *p; ++p) {
     hash ^= static_cast<unsigned char>(*p);
@@ -1770,23 +1774,28 @@ Translation Translate(const std::vector<uint32_t>& words, bool pixel) {
     }
   }
   if (translator.usesCubeMap) {
+    // Xenos CUBE dst, src0, src1: compiler passes src0=v.zzxy, src1=v.yxzz -> v=(src0.z, src1.x, src0.x).
+    // Returns vec4(tc, sc, 2.0 * major, face_id) so shader computes rcp(abs(r.z)) and r.yx * rcp + 1.5 -> [1, 2].
     glsl +=
         "highp float flipIf(highp float v, bool flip) { return uintBitsToFloat(floatBitsToUint(v) ^ (flip ? 0x80000000u : 0u)); }\n"
-        "vec4 cubeMapX(vec3 v) { return vec4(flipIf(v.z, v.x >= 0.0), flipIf(v.y, true), v.x >= 0.0 ? 0.0 : 1.0, 2.0 * abs(v.x)); }\n"
-        "vec4 cubeMapY(vec3 v) { return vec4(v.x, flipIf(v.z, v.y < 0.0), v.y >= 0.0 ? 2.0 : 3.0, 2.0 * abs(v.y)); }\n"
-        "vec4 cubeMapZ(vec3 v) { return vec4(flipIf(v.x, v.z < 0.0), flipIf(v.y, true), v.z >= 0.0 ? 4.0 : 5.0, 2.0 * abs(v.z)); }\n"
+        "vec4 cubeMapX(vec3 v) { return vec4(flipIf(v.y, true), flipIf(v.z, v.x >= 0.0), 2.0 * v.x, v.x >= 0.0 ? 0.0 : 1.0); }\n"
+        "vec4 cubeMapY(vec3 v) { return vec4(flipIf(v.z, v.y < 0.0), v.x, 2.0 * v.y, v.y >= 0.0 ? 2.0 : 3.0); }\n"
+        "vec4 cubeMapZ(vec3 v) { return vec4(flipIf(v.y, true), flipIf(v.x, v.z < 0.0), 2.0 * v.z, v.z >= 0.0 ? 4.0 : 5.0); }\n"
         "vec4 cubeMap(vec4 a, vec4 b) {\n"
-        "    return (abs(a.x) >= abs(a.y) && abs(a.x) >= abs(a.z)) ? cubeMapX(a.xyz) : (abs(a.y) >= abs(a.z)) ? cubeMapY(a.xyz) : cubeMapZ(a.xyz); }\n";
+        "    vec3 v = vec3(a.z, b.x, a.x);\n"
+        "    return (abs(v.z) >= abs(v.x) && abs(v.z) >= abs(v.y)) ? cubeMapZ(v) : (abs(v.y) >= abs(v.x)) ? cubeMapY(v) : cubeMapX(v); }\n";
   }
   if (translator.usesCubeDir) {
+    // Xenos tfetchCube receives c.xy in [1.0, 2.0] (centered at 1.5) and face index in c.z (0..5).
     glsl +=
         "highp vec3 cubeDirection(highp vec3 c) {\n"
-        "    uint face = uint(c.z);\n"
+        "    uint face = uint(clamp(floor(c.z + 0.5), 0.0, 5.0));\n"
+        "    highp vec2 uv = 2.0 * c.xy - 3.0;\n"
         "    highp vec3 major = face == 0u ? vec3(1.0, 0.0, 0.0) : face == 1u ? vec3(-1.0, 0.0, 0.0) : face == 2u ? vec3(0.0, 1.0, 0.0)\n"
         "        : face == 3u ? vec3(0.0, -1.0, 0.0) : face == 4u ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 0.0, -1.0);\n"
         "    highp vec3 sx = face == 0u ? vec3(0.0, 0.0, -1.0) : face == 1u ? vec3(0.0, 0.0, 1.0) : face == 5u ? vec3(-1.0, 0.0, 0.0) : vec3(1.0, 0.0, 0.0);\n"
         "    highp vec3 sy = face == 2u ? vec3(0.0, 0.0, 1.0) : face == 3u ? vec3(0.0, 0.0, -1.0) : vec3(0.0, -1.0, 0.0);\n"
-        "    return major + sx * c.x + sy * c.y; }\n";
+        "    return major + sx * uv.x + sy * uv.y; }\n";
   }
 
   // Separate texture binding ranges for VS (12..15) and PS (0..11) so linked programs never collide.

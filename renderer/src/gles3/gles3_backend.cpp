@@ -1585,7 +1585,17 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
             drawConst_.texBias[fetch.slot][2], drawConst_.texBias[fetch.slot][3],
             drawConst_.texFlags[fetch.slot >> 2u][fetch.slot & 3u]);
       }
-      const bool isWaterPuddle = (vs->hash == 0x34205290096177eeULL);
+      bool hasResColor = false, hasResDepth = false;
+      for (const XenosGlsl::TextureFetch& fetch : ps->textureFetches) {
+        if (fetch.slot >= 32u) continue;
+        const uint32_t w1 = regs[kRegFetchConstants + fetch.slot * 6u + 1u];
+        const auto* rs = resources_.ResolvedAt(w1 & 0xFFFFF000u);
+        if (rs) {
+          if (rs->isDepth) hasResDepth = true;
+          else hasResColor = true;
+        }
+      }
+      const bool isWaterPuddle = (hasResColor && hasResDepth);
       if (blendControls[0] != 0x00010001u || rectangles || isWaterPuddle) {
         const size_t maxC = isWaterPuddle ? 32u : 8u;
         const size_t n = ps->constantMap.empty() ? maxC : std::min<size_t>(ps->constantMap.size(), maxC);
