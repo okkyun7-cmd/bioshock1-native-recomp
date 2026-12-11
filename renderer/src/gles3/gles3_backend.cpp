@@ -2111,10 +2111,14 @@ bool Gles3Backend::ExecuteResolve(const uint32_t* regs) {
 
   const uint32_t tl = regs[kRegScissorTopLeft];
   const uint32_t br = regs[kRegScissorBottomRight];
-  const uint32_t x0 = tl & 0x7FFFu;
-  const uint32_t y0 = (tl >> 16) & 0x7FFFu;
-  uint32_t x1 = br & 0x7FFFu;
-  uint32_t y1 = (br >> 16) & 0x7FFFu;
+  const uint32_t winOff = regs[kRegWindowOffset];
+  const bool ignoreWinOff = (tl & 0x80000000u) != 0;
+  const int32_t offX = ignoreWinOff ? 0 : (static_cast<int32_t>(winOff << 17) >> 17);
+  const int32_t offY = ignoreWinOff ? 0 : (static_cast<int32_t>(winOff << 1) >> 17);
+  const uint32_t x0 = static_cast<uint32_t>(std::max<int32_t>(0, static_cast<int32_t>(tl & 0x7FFFu) + offX));
+  const uint32_t y0 = static_cast<uint32_t>(std::max<int32_t>(0, static_cast<int32_t>((tl >> 16) & 0x7FFFu) + offY));
+  uint32_t x1 = static_cast<uint32_t>(std::max<int32_t>(0, static_cast<int32_t>(br & 0x7FFFu) + offX));
+  uint32_t y1 = static_cast<uint32_t>(std::max<int32_t>(0, static_cast<int32_t>((br >> 16) & 0x7FFFu) + offY));
   if (x1 > pitch) x1 = pitch;
   if (x1 <= x0 || y1 <= y0 || x1 - x0 > 4096 || y1 - y0 > 4096) return false;
 
@@ -2358,30 +2362,41 @@ bool Gles3Backend::ExecuteResolve(const uint32_t* regs) {
         // skips FBO switch, state invalidation, shader/UBO bind, and full-screen draw!
         // When resolving an unclamped GL_RGBA16F surface or biased surface to a clamped UNORM/SNORM
         // format, run ResolveCopyProgram so clamping happens BEFORE bilinear filtering & sampling.
-        const int32_t srcX0 = static_cast<int32_t>(std::lround(hostX0));
-        const int32_t srcY0 = static_cast<int32_t>(std::lround(hostY0));
-        // On Xenos, RB_COPY_DEST_BASE points to the texture origin (0, 0) while PA_SC_WINDOW_SCISSOR
-        // (x0, y0)..(x1, y1) selects the in-place sub-rectangle copied from EDRAM into dst->tex
-        // (e.g., BioShock's scissor-optimized refraction resolves for particles at the bottom of the
-        // screen updating only y=532..720 of the 1280x720 scene color texture). Copying into (0, 0)
-        // overwrote the top of the refraction texture with bottom-of-screen pixels!
-        const int32_t dstX = (srcX0 >= 0 && static_cast<uint32_t>(srcX0) + hostW <= dst->width)
+        int32_t srcX0 = static_cast<int32_t>(std::lround(hostX0));
+        int32_t srcY0 = static_cast<int32_t>(std::lround(hostY0));
+        uint32_t copyW = hostW;
+        uint32_t copyH = hostH;
+        // On Xenos, BioShock issues scissor/height-cropped refraction resolves (e.g. 1280x432 or
+        // 1280x520) into the full 1280x720 HDR scene-color texture (0x13f38000) whose lower rows
+        // still contain stale unlit pre-light data from RESOLVE #4; refractive floor/water meshes
+        // extending below y=520 then sample those unlit dark rows, creating a razor-sharp black
+        // cutoff across the puddle! When resolving a full-sized GL_RGBA16F color target directly,
+        // copy the full srcW x srcH surface so every pixel of the refraction texture is fresh.
+        if (!fromDepth && !colorClear && !depthClear && dstFmt == GL_RGBA16F &&
+            srcW == dst->width && srcH == dst->height &&
+            (srcX0 != 0 || srcY0 != 0 || copyW != srcW || copyH != srcH)) {
+          srcX0 = 0;
+          srcY0 = 0;
+          copyW = srcW;
+          copyH = srcH;
+        }
+        const int32_t dstX = (srcX0 >= 0 && static_cast<uint32_t>(srcX0) + copyW <= dst->width)
                                  ? srcX0
                                  : 0;
-        const int32_t dstY = (srcY0 >= 0 && static_cast<uint32_t>(srcY0) + hostH <= dst->height)
+        const int32_t dstY = (srcY0 >= 0 && static_cast<uint32_t>(srcY0) + copyH <= dst->height)
                                  ? srcY0
                                  : 0;
         const bool boundsOk = srcX0 >= 0 && srcY0 >= 0 &&
-            static_cast<uint32_t>(srcX0) + hostW <= srcW &&
-            static_cast<uint32_t>(srcY0) + hostH <= srcH &&
+            static_cast<uint32_t>(srcX0) + copyW <= srcW &&
+            static_cast<uint32_t>(srcY0) + copyH <= srcH &&
             dstX >= 0 && dstY >= 0 &&
-            static_cast<uint32_t>(dstX) + hostW <= dst->width &&
-            static_cast<uint32_t>(dstY) + hostH <= dst->height;
+            static_cast<uint32_t>(dstX) + copyW <= dst->width &&
+            static_cast<uint32_t>(dstY) + copyH <= dst->height;
         if (dstX != 0 || dstY != 0) {
           static std::atomic<uint32_t> s_subrectLogs{0};
           if (s_subrectLogs.fetch_add(1, std::memory_order_relaxed) < 8u) {
             GLESLOG("BS1-SUBRECT-RESOLVE: base=0x%08x src=(%d,%d)+%ux%u -> dst=(%d,%d) in %ux%u",
-                    destBase, srcX0, srcY0, hostW, hostH, dstX, dstY, dst->width, dst->height);
+                    destBase, srcX0, srcY0, copyW, copyH, dstX, dstY, dst->width, dst->height);
           }
         }
 
@@ -2392,21 +2407,21 @@ bool Gles3Backend::ExecuteResolve(const uint32_t* regs) {
           std::fprintf(static_cast<FILE*>(diagFile_),
                        "RESOLVE #%u fromD=%d src=%ux%u(fmt=0x%x) dst=0x%08x dstInfo=0x%08x "
                        "exp=%d clamp=%u direct=%d clr=%d/%d draws=%u "
-                       "tl=(%u,%u) br=(%u,%u) copy=(%d,%d)+%ux%u->(%d,%d) in %ux%u off=0x%x pitch=0x%x\n",
+                       "tl=(%u,%u) br=(%u,%u) copy=(%d,%d)+%ux%u->(%d,%d) in %ux%u woff=0x%x pitch=0x%x\n",
                        frameResolves_ + 1u, fromDepth ? 1 : 0, srcW, srcH,
                        static_cast<unsigned>(dstFmt), destBase, destInfo, expBias, clampModeI,
                        canDirectCopy ? 1 : 0, colorClear ? 1 : 0, depthClear ? 1 : 0,
-                       drawsBeforeResolve, x0, y0, x1, y1, srcX0, srcY0, hostW, hostH, dstX, dstY,
-                       dst->width, dst->height, regs[0x2316u], destPitchReg);
+                       drawsBeforeResolve, x0, y0, x1, y1, srcX0, srcY0, copyW, copyH, dstX, dstY,
+                       dst->width, dst->height, winOff, destPitchReg);
         }
 
-        // If this exact (srcTex, srcX0, srcY0, hostW, hostH) was ALREADY copied into dst->tex
+        // If this exact (srcTex, srcX0, srcY0, copyW, copyH) was ALREADY copied into dst->tex
         // and srcTex has received zero draws/clears since then (e.g. #49 after 19 bloom draws into
         // other targets), skip the redundant glCopyImageSubData!
         const bool sameUnmodifiedSrc =
             canDirectCopy && prevGW != 0 && dst->lastSrcTex == srcTex &&
             dst->lastSrcDrawGen == srcDrawGen && dst->lastSrcX0 == srcX0 &&
-            dst->lastSrcY0 == srcY0 && dst->lastHostW == hostW && dst->lastHostH == hostH &&
+            dst->lastSrcY0 == srcY0 && dst->lastHostW == copyW && dst->lastHostH == copyH &&
             prevWriteSeq == curWriteSeq;
         if (sameUnmodifiedSrc) {
           ++resolveStats_.skipped;
@@ -2420,11 +2435,11 @@ bool Gles3Backend::ExecuteResolve(const uint32_t* regs) {
         } else {
         if (fromDepth) ++resolveStats_.depth;
         else ++resolveStats_.color;
-        resolveStats_.pixels += static_cast<uint64_t>(hostW) * hostH;
+        resolveStats_.pixels += static_cast<uint64_t>(copyW) * copyH;
         ++frameResolves_;
         if (resolveDumpActive_) {
           GLESLOG("RES-DUMP: #%u depth=%d src=%ux%u dst=%ux%u guest=%ux%u fmt=0x%x base=0x%08x edram=0x%x draws=%u clr=%d/%d direct=%d",
-                  frameResolves_, fromDepth ? 1 : 0, srcW, srcH, hostW, hostH, width, height,
+                  frameResolves_, fromDepth ? 1 : 0, srcW, srcH, copyW, copyH, width, height,
                   dstFmt, destBase,
                   fromDepth ? (depthInfo & 0xFFFu) : (colorInfos[sourceSelect < 4u ? sourceSelect : 0u] & 0xFFFu),
                   drawsBeforeResolve, colorClear ? 1 : 0, depthClear ? 1 : 0, canDirectCopy ? 1 : 0);
@@ -2437,8 +2452,8 @@ bool Gles3Backend::ExecuteResolve(const uint32_t* regs) {
           dst->lastSrcDrawGen = srcDrawGen;
           dst->lastSrcX0 = srcX0;
           dst->lastSrcY0 = srcY0;
-          dst->lastHostW = hostW;
-          dst->lastHostH = hostH;
+          dst->lastHostW = copyW;
+          dst->lastHostH = copyH;
           if (prevGW == 0 || dst->guestWidth != prevGW || dst->guestHeight != prevGH ||
               dst->rbSwapped != prevRb || dst->expBias != prevExp || dst->clampMode != prevClamp) {
             ++resolveGen_;
@@ -2451,7 +2466,7 @@ bool Gles3Backend::ExecuteResolve(const uint32_t* regs) {
           // single copy flushed right before bloom/sub-rect/tonemap!
           const bool isFullRectColorCopy =
               !fromDepth && !colorClear && !depthClear &&
-              srcX0 == 0 && srcY0 == 0 && hostW == dst->width && hostH == dst->height;
+              srcX0 == 0 && srcY0 == 0 && copyW == dst->width && copyH == dst->height;
           // Execute every refraction resolve in command order: deferring consecutive full-rect
           // HDR resolves causes temporal feedback / rainbow blocks in multi-pass water & glass.
           const bool canDeferConsec = false;
@@ -2462,8 +2477,8 @@ bool Gles3Backend::ExecuteResolve(const uint32_t* regs) {
             pendingResolve_.destBase = destBase;
             pendingResolve_.srcX0 = srcX0;
             pendingResolve_.srcY0 = srcY0;
-            pendingResolve_.hostW = hostW;
-            pendingResolve_.hostH = hostH;
+            pendingResolve_.hostW = copyW;
+            pendingResolve_.hostH = copyH;
             ++sameDestResolveStreak_;
             ++resolveStats_.skipped;
             didAny = true;
@@ -2489,7 +2504,7 @@ bool Gles3Backend::ExecuteResolve(const uint32_t* regs) {
             const double drawMs = tBeforeCopy - gpuProfLastStampMs_;
             glCopyImageSubData(srcTex, GL_TEXTURE_2D, 0, srcX0, srcY0, 0,
                                dst->tex, GL_TEXTURE_2D, 0, dstX, dstY, 0,
-                               static_cast<GLsizei>(hostW), static_cast<GLsizei>(hostH), 1);
+                               static_cast<GLsizei>(copyW), static_cast<GLsizei>(copyH), 1);
             glFinish();
             const double tAfterCopy = nowMs();
             const double copyMs = tAfterCopy - tBeforeCopy;
@@ -2497,7 +2512,7 @@ bool Gles3Backend::ExecuteResolve(const uint32_t* regs) {
             gpuProfTotalCopyMs_ += copyMs;
             gpuProfLastStampMs_ = tAfterCopy;
             GLESLOG("GPU-PROF: #%02u %s %ux%u(g=%ux%u tl=%u,%u off=0x%x pitch=0x%x) fmt=0x%x base=0x%08x ed=0x%x | draws=%u(rect=%u idx=%u at=%u sk=%u vrs=%u) tex=%u(slow=%u srgb=%u) | drawGpu=%.2fms copyGpu=%.2fms lastPs=%016llx(len=%u)",
-                    frameResolves_, fromDepth ? "D" : "C", hostW, hostH, width, height, x0, y0,
+                    frameResolves_, fromDepth ? "D" : "C", copyW, copyH, width, height, x0, y0,
                     regs[0x2316u], destPitchReg, dstFmt, destBase,
                     fromDepth ? (depthInfo & 0xFFFu) : (colorInfos[sourceSelect < 4u ? sourceSelect : 0u] & 0xFFFu),
                     gpuProfPassDraws_, gpuProfPassRects_, gpuProfPassIndices_,
@@ -2520,7 +2535,7 @@ bool Gles3Backend::ExecuteResolve(const uint32_t* regs) {
           } else {
             glCopyImageSubData(srcTex, GL_TEXTURE_2D, 0, srcX0, srcY0, 0,
                                dst->tex, GL_TEXTURE_2D, 0, dstX, dstY, 0,
-                               static_cast<GLsizei>(hostW), static_cast<GLsizei>(hostH), 1);
+                               static_cast<GLsizei>(copyW), static_cast<GLsizei>(copyH), 1);
           }
           didAny = true;
           }
@@ -2549,7 +2564,7 @@ bool Gles3Backend::ExecuteResolve(const uint32_t* regs) {
           glDrawBuffers(1, &db);
           // Discard previous dst->tex contents only on full-surface overwrites so sub-rect resolves
           // preserve untouched regions of dst->tex.
-          if (dstX == 0 && dstY == 0 && hostW == dst->width && hostH == dst->height) {
+          if (dstX == 0 && dstY == 0 && copyW == dst->width && copyH == dst->height) {
             glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &db);
           }
 
@@ -2559,13 +2574,13 @@ bool Gles3Backend::ExecuteResolve(const uint32_t* regs) {
           glDisable(GL_CULL_FACE);
           glDisablei(GL_BLEND, 0);
           glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-          glViewport(dstX, dstY, static_cast<GLsizei>(hostW), static_cast<GLsizei>(hostH));
+          glViewport(dstX, dstY, static_cast<GLsizei>(copyW), static_cast<GLsizei>(copyH));
 
           PresentParamsCpu pp{};
-          pp.uvRect[0] = hostX0 / static_cast<float>(srcW);
-          pp.uvRect[1] = hostY0 / static_cast<float>(srcH);
-          pp.uvRect[2] = static_cast<float>(hostW) / static_cast<float>(srcW);
-          pp.uvRect[3] = static_cast<float>(hostH) / static_cast<float>(srcH);
+          pp.uvRect[0] = static_cast<float>(srcX0) / static_cast<float>(srcW);
+          pp.uvRect[1] = static_cast<float>(srcY0) / static_cast<float>(srcH);
+          pp.uvRect[2] = static_cast<float>(copyW) / static_cast<float>(srcW);
+          pp.uvRect[3] = static_cast<float>(copyH) / static_cast<float>(srcH);
           pp.params[0] = 0.0f;
           pp.params[1] = colorScale;
           pp.params[2] = clampMode;

@@ -1600,9 +1600,12 @@ void Gles3Resources::UploadTextureData(GuestTexture& tex, const uint32_t words[6
   const uint32_t baseBlocksWide = (width + blockDiv - 1u) / blockDiv;
   const uint32_t baseBlocksHigh = (height + blockDiv - 1u) / blockDiv;
   const uint32_t pitchBlocks = std::max(pitchTexels / blockDiv, 1u);
+  const uint32_t pitchBlocksAligned =
+      tiled ? ((std::max(pitchBlocks, baseBlocksWide) + 31u) & ~31u) : std::max(pitchBlocks, baseBlocksWide);
   const uint32_t rowsBlocksAligned = tiled ? ((baseBlocksHigh + 31u) & ~31u) : baseBlocksHigh;
-  const size_t faceBytes =
-      static_cast<size_t>(std::max(pitchBlocks, baseBlocksWide)) * rowsBlocksAligned * fmt.blockBytes;
+  const size_t rawFaceBytes =
+      static_cast<size_t>(pitchBlocksAligned) * rowsBlocksAligned * fmt.blockBytes;
+  const size_t faceBytes = isCube ? ((rawFaceBytes + 4095u) & ~size_t{4095u}) : rawFaceBytes;
 
   uint32_t x0 = 0, y0 = 0;
   PackedBaseOffset(packedMips, width, height, x0, y0);
