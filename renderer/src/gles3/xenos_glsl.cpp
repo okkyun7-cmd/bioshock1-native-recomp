@@ -1530,7 +1530,7 @@ void SetVertexTextureBuffers(bool enabled) { g_vertexTextureBuffers = enabled; }
 bool VertexTextureBuffers() { return g_vertexTextureBuffers; }
 
 uint64_t Version() {
-  static const char* const tag = "bs1-xenos-glsl-es320-v14-highp-mull";
+  static const char* const tag = "bs1-xenos-glsl-es320-v15-7e3clamp";
   uint64_t hash = 14695981039346656037ULL;
   for (const char* p = tag; *p; ++p) {
     hash ^= static_cast<unsigned char>(*p);
@@ -1934,8 +1934,15 @@ Translation Translate(const std::vector<uint32_t>& words, bool pixel) {
         } else {
           glsl += Format(
               "    { vec4 outC = oC%u * colorExpBias.%s;\n"
-              "      frag_c%u = mix(outC, vec4(0.0), isnan(outC)); }\n",
-              i, biasLane[i], i);
+              "      outC = mix(outC, vec4(0.0), isnan(outC));\n"
+              "      outC = mix(outC, sign(outC) * 65000.0, isinf(outC));\n"
+              "      if ((flags.w & %uu) != 0u) {\n"
+              "        outC = vec4(clamp(outC.rgb, vec3(0.0), vec3(31.875)), clamp(outC.a, 0.0, 1.0));\n"
+              "      } else {\n"
+              "        outC = clamp(outC, vec4(-65000.0), vec4(65000.0));\n"
+              "      }\n"
+              "      frag_c%u = outC; }\n",
+              i, biasLane[i], 1u << i, i);
         }
       }
     }

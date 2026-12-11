@@ -1185,7 +1185,17 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
   drawConst_.flags[0] = vteFlags | (((regs[kRegVertexControl] & 1u) != 0) ? 0x10000u : 0u);
   drawConst_.flags[1] = alphaTestEnabled ? (colorControl & 7u) : 7u;
   drawConst_.flags[2] = alphaTestEnabled ? regs[kRegAlphaReference] : 0u;
-  drawConst_.flags[3] = 0u;
+  // Bitmask of active RTs using Xenos 7e3 unsigned float (k_2_10_10_10_FLOAT = 3 / 12):
+  // emulated on signed GL_RGBA16F, so fragment shaders clamp RGB to [0, 31.875] and A to [0, 1]
+  // to prevent negative/Inf HDR writes and negative (1 - src.a) blend factors on underwater/fog passes.
+  uint32_t rt7e3Mask = 0u;
+  for (uint32_t i = 0; i < 4; ++i) {
+    const uint32_t cfmt = (colorInfos[i] >> 16) & 0xFu;
+    if (cfmt == 3u || cfmt == 12u) {
+      rt7e3Mask |= (1u << i);
+    }
+  }
+  drawConst_.flags[3] = rt7e3Mask;
   drawConst_.pixelGen[0] = scaleX > 0.0f ? 1.0f / scaleX : 1.0f;
   drawConst_.pixelGen[1] = scaleY > 0.0f ? 1.0f / scaleY : 1.0f;
   drawConst_.pixelGen[2] =

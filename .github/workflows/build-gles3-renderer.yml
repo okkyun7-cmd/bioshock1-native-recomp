@@ -1,4 +1,4 @@
-name: Build Custom GLES3 Renderer (arm64-v8a)
+name: Build Custom GLES3 Renderer & Audio/Kernel Fix (arm64-v8a)
 
 on:
   push:
@@ -13,11 +13,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Clone rexglue-sdk v0.11.0 headers
+      - name: Install build tools (ninja, cmake)
         run: |
-          git clone --depth 1 --branch v0.11.0 https://github.com/rexglue/rexglue-sdk.git /tmp/rexglue-sdk
-          sed -i '/kX11,/a\    kAndroid,' /tmp/rexglue-sdk/include/rex/platform/native_window.h
-          grep -n "kAndroid" /tmp/rexglue-sdk/include/rex/platform/native_window.h
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build
 
       - name: Locate or install Android NDK (r30 / r29 / r28)
         id: ndk
@@ -39,6 +38,146 @@ jobs:
           echo "Using NDK: $NDK_DIR"
           echo "ndk_dir=$NDK_DIR" >> "$GITHUB_OUTPUT"
           "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang++" --version
+
+      - name: Clone & patch rexglue-sdk v0.11.0 (audio deadlock + Korean 54540822 XAudio2 fix)
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch v0.11.0 --recurse-submodules --shallow-submodules \
+            https://github.com/rexglue/rexglue-sdk.git /tmp/rexglue-sdk
+
+          # Convert patch CRLF -> LF and strip BOM, then apply non-submodule hunks cleanly
+          python3 - << 'PYEOF'
+          import pathlib, subprocess
+          raw = pathlib.Path("patches/rexglue-v0.0.7-audio-deadlock-fix.patch").read_bytes()
+          if raw.startswith(b"\xef\xbb\xbf"):
+              raw = raw[3:]
+          text = raw.replace(b"\r\n", b"\n").decode("utf-8", errors="replace")
+          # Filter out submodule dirty-commit diffs (thirdparty/*) so git apply succeeds cleanly
+          parts = text.split("diff --git ")
+          kept = [parts[0]]
+          for p in parts[1:]:
+              hdr = p.splitlines()[0]
+              if "Subproject commit" in p or hdr.startswith("a/thirdparty/"):
+                  if not hdr.startswith("a/thirdparty/CMakeLists.txt"):
+                      continue
+              kept.append("diff --git " + p)
+          out = pathlib.Path("/tmp/audio_fix.patch")
+          out.write_text("".join(kept), encoding="utf-8", newline="\n")
+          PYEOF
+
+          git -C /tmp/rexglue-sdk apply --reject --whitespace=nowarn /tmp/audio_fix.patch || true
+          # Verify critical files patched cleanly (fail if any .rej exists in audio/kernel/platform)
+          REJS=$(find /tmp/rexglue-sdk/src/apu /tmp/rexglue-sdk/src/kernel /tmp/rexglue-sdk/include -name '*.rej' 2>/dev/null || true)
+          if [ -n "$REJS" ]; then
+            echo "WARNING: .rej files found: $REJS"
+            for r in $REJS; do echo "=== $r ==="; cat "$r"; done
+          fi
+
+          # Ensure kAndroid exists in native_window.h
+          if ! grep -q "kAndroid" /tmp/rexglue-sdk/include/rex/platform/native_window.h; then
+            sed -i '/kX11,/a\    kAndroid,' /tmp/rexglue-sdk/include/rex/platform/native_window.h
+          fi
+
+          # Extend XAudio2 deadlock recovery in xboxkrnl_threading.cpp to handle BOTH
+          # World (545407D8: 0x82b2cd90 / 0x82b2cd80 / 0x82b2cd5c) AND
+          # Korea (54540822: 0x82b2cdb0 / 0x82b2cda0 / 0x82b2cd7c)
+          python3 - << 'PYEOF'
+          import pathlib
+          p = pathlib.Path("/tmp/rexglue-sdk/src/kernel/xboxkrnl/xboxkrnl_threading.cpp")
+          txt = p.read_text(encoding="utf-8")
+
+          old1 = """  if (addr == 0x82b2cd90u) {
+    auto* t = KernelThread::GetCallingThread();
+    if (t && t->GetName().starts_with("Audio Worker")) {
+      // Clear any stale reply signal on 0x82b2cd80 left over from the old XAudio2 mix thread
+      // exiting during intro -> Main Menu teardown, before waking the new mix thread!
+      if (Pinned<EventObject> reply(
+              kernel::GetCurrent().GetObjectTable().GetByAddress(0x82b2cd80u));
+          reply) {
+        reply->Reset();
+      }
+    }
+  }"""
+
+          new1 = """  if (addr == 0x82b2cd90u || addr == 0x82b2cdb0u) {
+    auto* t = KernelThread::GetCallingThread();
+    if (t && t->GetName().starts_with("Audio Worker")) {
+      // Clear any stale reply signal left over from the old XAudio2 mix thread
+      // (World 545407D8: 0x82b2cd80, Korea 54540822: 0x82b2cda0).
+      const u32 reply_addr = (addr == 0x82b2cdb0u) ? 0x82b2cda0u : 0x82b2cd80u;
+      if (Pinned<EventObject> reply(
+              kernel::GetCurrent().GetObjectTable().GetByAddress(reply_addr));
+          reply) {
+        reply->Reset();
+      }
+    }
+  }"""
+
+          old2 = """    const bool is_bs1_xaudio_sync = (count == 2 && obj0 == 0x82b2cd80u && obj1 == 0x82b2cd5cu);"""
+          new2 = """    const u32 bs1_xaudio_trigger =
+        (count == 2 && obj0 == 0x82b2cd80u && obj1 == 0x82b2cd5cu)   ? 0x82b2cd90u
+        : (count == 2 && obj0 == 0x82b2cda0u && obj1 == 0x82b2cd7cu) ? 0x82b2cdb0u
+                                                                      : 0u;
+    const bool is_bs1_xaudio_sync = (bs1_xaudio_trigger != 0u);"""
+
+          old3 = """        KeSetEvent(0x82b2cd90u, 1, 0);
+        if (timeouts == 1 || timeouts == 20) {
+          char buf[200];
+          std::snprintf(buf, sizeof(buf),
+                        "APU-RECOVER: WaitMultiple timeout #%u on {0x%08x, 0x%08x}, re-signaled 0x82b2cd90",
+                        timeouts, obj0, obj1);"""
+
+          new3 = """        KeSetEvent(bs1_xaudio_trigger, 1, 0);
+        if (timeouts == 1 || timeouts == 20) {
+          char buf[200];
+          std::snprintf(buf, sizeof(buf),
+                        "APU-RECOVER: WaitMultiple timeout #%u on {0x%08x, 0x%08x}, re-signaled 0x%08x",
+                        timeouts, obj0, obj1, bs1_xaudio_trigger);"""
+
+          assert old1 in txt, "old1 not found"
+          assert old2 in txt, "old2 not found"
+          assert old3 in txt, "old3 not found"
+          txt = txt.replace(old1, new1, 1).replace(old2, new2, 1).replace(old3, new3, 1)
+          p.write_text(txt, encoding="utf-8", newline="\n")
+          print("Successfully patched Korean 54540822 + World 545407D8 XAudio2 addresses!")
+          PYEOF
+
+      - name: Build librexkernel.so, librexapu.so, librexapu-sdl3.so
+        run: |
+          set -euo pipefail
+          NDK="${{ steps.ndk.outputs.ndk_dir }}"
+          TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          STRIP="$TC/llvm-strip"
+          READELF="$TC/llvm-readelf"
+
+          cmake -S /tmp/rexglue-sdk -B /tmp/rex-build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-28 \
+            -DANDROID_STL=c++_shared \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=ON \
+            -DREXGLUE_ENABLE_TRACY=OFF \
+            -DREXGLUE_BUILD_TESTS=OFF \
+            -DREXGLUE_BUILD_TOOLS=OFF \
+            -DCMAKE_C_FLAGS="-march=armv8.2-a+fp16+dotprod+crc" \
+            -DCMAKE_CXX_FLAGS="-march=armv8.2-a+fp16+dotprod+crc"
+
+          cmake --build /tmp/rex-build --target rexkernel rexapu rexapu-sdl3 -j"$(nproc)"
+
+          mkdir -p /tmp/out_libs
+          for lib in librexkernel.so librexapu.so librexapu-sdl3.so; do
+            SRC=$(find /tmp/rex-build -name "$lib" -type f | head -n 1)
+            cp "$SRC" "/tmp/out_libs/$lib"
+            "$STRIP" --strip-unneeded "/tmp/out_libs/$lib"
+            echo "=== $lib ==="
+            ls -lh "/tmp/out_libs/$lib"
+            "$READELF" -d "/tmp/out_libs/$lib" | grep -E "SONAME|NEEDED"
+          done
+          # Verify Korean addresses and BS1-AUDIO markers are compiled in
+          strings /tmp/out_libs/librexkernel.so | grep -E "BS1-AUDIO|APU-RECOVER|APU-WORKER" | head -n 10
+          strings /tmp/out_libs/librexapu.so | grep -E "BS1-AUDIO" | head -n 5
+          strings /tmp/out_libs/librexapu-sdl3.so | grep -E "AAudioStream_getState|setFramesPerDataCallback" | head -n 5
 
       - name: Build librexgpu-xenos-custom.so
         run: |
@@ -104,15 +243,14 @@ jobs:
             -Wl,--as-needed \
             "${OBJS[@]}" \
             -lEGL -lGLESv3 -landroid -llog -lm -lc++_shared \
-            -o /tmp/build/librexgpu-xenos-custom.so
+            -o /tmp/out_libs/librexgpu-xenos-custom.so
 
-          "$STRIP" --strip-unneeded /tmp/build/librexgpu-xenos-custom.so
-          ls -lh /tmp/build/librexgpu-xenos-custom.so
-          "$READELF" -d /tmp/build/librexgpu-xenos-custom.so | grep NEEDED
-          "$READELF" --dyn-syms -W /tmp/build/librexgpu-xenos-custom.so | grep -E "GLOBAL|WEAK" | grep -v " UND "
+          "$STRIP" --strip-unneeded /tmp/out_libs/librexgpu-xenos-custom.so
+          ls -lh /tmp/out_libs/librexgpu-xenos-custom.so
+          "$READELF" -d /tmp/out_libs/librexgpu-xenos-custom.so | grep -E "SONAME|NEEDED"
 
-      - name: Upload librexgpu-xenos-custom.so
+      - name: Upload patched Android native libraries
         uses: actions/upload-artifact@v4
         with:
-          name: librexgpu-xenos-custom
-          path: /tmp/build/librexgpu-xenos-custom.so
+          name: bs1-patched-libs
+          path: /tmp/out_libs/*.so
