@@ -15,6 +15,15 @@
 
 namespace {
 std::atomic<uint64_t> g_android_custom_present_count{0};
+FILE* g_refractDiagFp = nullptr;
+uint32_t g_refractDiagFrames = 0;
+uint32_t g_refractFrameDrawIdx = 0;
+uint32_t g_refractCaught = 0;
+uint64_t g_refractCurFrame = 0;
+uint64_t g_refractDumpedShaders[64] = {};
+uint32_t g_refractDumpedCount = 0;
+bool g_refractHasBaseline = false;
+float g_refractBasePx[3][4] = {};
 }
 
 extern "C" __attribute__((visibility("default"))) uint64_t rex_android_get_custom_present_count() {
@@ -515,6 +524,35 @@ bool Gles3Backend::BeginFrame(uint64_t frame) {
   if (diagFile_) {
     std::fclose(static_cast<FILE*>(diagFile_));
     diagFile_ = nullptr;
+  }
+  g_refractFrameDrawIdx = 0;
+  g_refractCurFrame = frame;
+  if (g_refractDiagFrames > 0) {
+    --g_refractDiagFrames;
+    if (g_refractDiagFrames == 0 && g_refractDiagFp) {
+      std::fprintf(g_refractDiagFp, "=== REFRACT-DIAG DONE caught=%u ===\n", g_refractCaught);
+      std::fclose(g_refractDiagFp);
+      g_refractDiagFp = nullptr;
+      GLESLOG("BS1-REFRACT-DIAG complete (caught=%u)", g_refractCaught);
+    }
+  } else if ((frame % 15u) == 0u) {
+    static constexpr const char* kRefractTrig =
+        "/sdcard/Android/data/com.bioshock1.recomp/files/bs1_refract.trig";
+    static constexpr const char* kRefractOut =
+        "/sdcard/Android/data/com.bioshock1.recomp/files/bs1_refract.txt";
+    if (access(kRefractTrig, F_OK) == 0) {
+      unlink(kRefractTrig);
+      g_refractDiagFp = std::fopen(kRefractOut, "w");
+      if (g_refractDiagFp) {
+        g_refractDiagFrames = 240;
+        g_refractCaught = 0;
+        g_refractDumpedCount = 0;
+        g_refractHasBaseline = false;
+        std::fprintf(g_refractDiagFp, "=== BS1-REFRACT-DIAG start frame=%llu ===\n",
+                     static_cast<unsigned long long>(frame));
+        std::fflush(g_refractDiagFp);
+      }
+    }
   }
   if ((frame % 30u) == 0u) {
     static constexpr const char* kTrigPath = "/sdcard/Android/data/com.bioshock1.recomp/files/bs1_dump.trig";
@@ -1821,6 +1859,98 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
   const double dbTProg = sampleBreak ? sampleNowMs() : 0.0;
   if (sampleBreak) drawBreak_.progMs += (dbTProg - dbT4) * 32.0;
 
+  if (g_refractDiagFp && !depthOnly && psH != 0) {
+    ++g_refractFrameDrawIdx;
+  }
+  bool refractProbeThis = false;
+  float refractBefore[3][4] = {};
+  if (g_refractDiagFp && !depthOnly && psH != 0 && primaryColor &&
+      primaryColor->internalFormat == GL_RGBA16F && targetW >= 1200u && targetH >= 700u) {
+    for (const XenosGlsl::TextureFetch& fetch : ps->textureFetches) {
+      if (fetch.slot >= 32u) continue;
+      const uint32_t fb = kRegFetchConstants + fetch.slot * 6u;
+      const uint32_t tAddr = regs[fb + 1] & 0xFFFFF000u;
+      const auto* rs = resources_.ResolvedAt(tAddr);
+      if (rs && !rs->isDepth && rs->width >= 1200u) {
+        refractProbeThis = true;
+        break;
+      }
+    }
+    if (refractProbeThis) {
+      static const int kProbeY[3] = {66, 98, 165};
+      for (int p = 0; p < 3; ++p) {
+        glReadPixels(609, kProbeY[p], 1, 1, GL_RGBA, GL_FLOAT, refractBefore[p]);
+      }
+      auto dumpOnce = [&](uint64_t h, const char* kind, const std::string& src) {
+        for (uint32_t k = 0; k < g_refractDumpedCount; ++k) {
+          if (g_refractDumpedShaders[k] == h) return;
+        }
+        if (g_refractDumpedCount < 64u) g_refractDumpedShaders[g_refractDumpedCount++] = h;
+        std::fprintf(g_refractDiagFp, "=== SHADER %s %016llx ===\n%s\n=== END %s ===\n",
+                     kind, static_cast<unsigned long long>(h), src.c_str(), kind);
+      };
+      dumpOnce(vs->hash, "VS", vs->glslSource);
+      dumpOnce(ps->hash, "PS", ps->glslSource);
+    }
+  }
+
+  auto finishRefractProbe = [&]() {
+    if (!refractProbeThis || !g_refractDiagFp) return;
+    static const int kProbeY[3] = {66, 98, 165};
+    float after[3][4] = {};
+    for (int p = 0; p < 3; ++p) {
+      glReadPixels(609, kProbeY[p], 1, 1, GL_RGBA, GL_FLOAT, after[p]);
+    }
+    bool jumped = false;
+    for (int p = 0; p < 3; ++p) {
+      if (std::fabs(after[p][0] - refractBefore[p][0]) > 0.25f ||
+          std::fabs(after[p][1] - refractBefore[p][1]) > 0.25f ||
+          std::fabs(after[p][2] - refractBefore[p][2]) > 0.25f) {
+        jumped = true;
+      }
+    }
+    if (g_refractDiagFrames >= 238u || jumped) {
+      std::fprintf(
+          g_refractDiagFp,
+          "REFRACT f=%llu d=%u prim=%u idx=%u vs=%016llx ps=%016llx bc0=0x%08x dc=0x%08x vte=0x%x "
+          "pGen=%d uboH=%d off=%zu | B0=(%.2f,%.2f,%.2f)->A0=(%.2f,%.2f,%.2f) "
+          "B1=(%.2f,%.2f,%.2f)->A1=(%.2f,%.2f,%.2f) B2=(%.2f,%.2f,%.2f)->A2=(%.2f,%.2f,%.2f)%s\n",
+          static_cast<unsigned long long>(g_refractCurFrame), g_refractFrameDrawIdx, primitive,
+          indexCount, static_cast<unsigned long long>(vs->hash),
+          static_cast<unsigned long long>(ps->hash), blendControls[0], depthControl, vteFlags,
+          pixelGenEnabled ? 1 : 0, uboHalf_, uboRingOffset_,
+          refractBefore[0][0], refractBefore[0][1], refractBefore[0][2],
+          after[0][0], after[0][1], after[0][2],
+          refractBefore[1][0], refractBefore[1][1], refractBefore[1][2],
+          after[1][0], after[1][1], after[1][2],
+          refractBefore[2][0], refractBefore[2][1], refractBefore[2][2],
+          after[2][0], after[2][1], after[2][2], jumped ? " ***JUMP***" : "");
+      for (const XenosGlsl::TextureFetch& fetch : ps->textureFetches) {
+        if (fetch.slot >= 32u) continue;
+        const uint32_t fb = kRegFetchConstants + fetch.slot * 6u;
+        const uint32_t* w = &regs[fb];
+        std::fprintf(
+            g_refractDiagFp,
+            "  TEX s=%u w=(%08x %08x %08x %08x %08x %08x) clamp=(%u,%u) uvSc=(%.3f,%.3f)\n",
+            fetch.slot, w[0], w[1], w[2], w[3], w[4], w[5],
+            (w[0] >> 10) & 7u, (w[0] >> 13) & 7u,
+            drawConst_.texUvScale[fetch.slot >> 1u][(fetch.slot & 1u) ? 2u : 0u],
+            drawConst_.texUvScale[fetch.slot >> 1u][(fetch.slot & 1u) ? 3u : 1u]);
+      }
+      const size_t pn = ps->constantMap.empty() ? 16u : std::min<size_t>(ps->constantMap.size(), 16u);
+      for (size_t ci = 0; ci < pn; ++ci) {
+        const uint32_t regIdx = ps->constantMap.empty() ? static_cast<uint32_t>(ci) : ps->constantMap[ci];
+        const float* fv = reinterpret_cast<const float*>(&regs[kRegPixelConstants + regIdx * 4u]);
+        std::fprintf(g_refractDiagFp, "  PC[%u]=(%.4g,%.4g,%.4g,%.4g)", regIdx, fv[0], fv[1], fv[2], fv[3]);
+      }
+      std::fprintf(g_refractDiagFp, "\n");
+      if (jumped) {
+        ++g_refractCaught;
+        std::fflush(g_refractDiagFp);
+      }
+    }
+  };
+
   const int32_t baseVertex = static_cast<int32_t>(regs[kRegIndexOffset]);
   const bool dmaIndexed = (sourceSelect == 0u && indexBase != 0u);
   if (!dmaIndexed && !convertQuads && !convertFan && !convertLineLoop) {
@@ -1829,6 +1959,7 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
       lastPrimRestart_ = false;
     }
     glDrawArrays(glTopo, baseVertex, static_cast<GLsizei>(indexCount));
+    finishRefractProbe();
     if (sampleBreak) {
       const double tEnd = sampleNowMs();
       drawBreak_.glDrawMs += (tEnd - dbTProg) * 32.0;
@@ -1865,6 +1996,7 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
       } else {
         glDrawElements(glTopo, static_cast<GLsizei>(indexCount), idxType, nullptr);
       }
+      finishRefractProbe();
       if (sampleBreak) {
         const double tEnd = sampleNowMs();
         drawBreak_.glDrawMs += (tEnd - dbTEbo) * 32.0;
@@ -1992,6 +2124,7 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
   } else {
     glDrawElements(glTopo, static_cast<GLsizei>(drawCount), GL_UNSIGNED_INT, idxPtr);
   }
+  finishRefractProbe();
   if (sampleBreak) {
     const double tEnd = sampleNowMs();
     drawBreak_.glDrawMs += (tEnd - dbTFb) * 32.0;
