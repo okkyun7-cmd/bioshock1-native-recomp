@@ -75,7 +75,8 @@ jobs:
 
           mkdir -p /tmp/out_libs
           for lib in librexkernel.so librexapu.so librexapu-sdl3.so; do
-            SRC=$(find /tmp/rex-build -name "$lib" -type f | head -n 1)
+            SRC=$(find /tmp/rexglue-sdk/out /tmp/rex-build -name "$lib" -type f 2>/dev/null | head -n 1)
+            test -n "$SRC"
             cp "$SRC" "/tmp/out_libs/$lib"
             "$STRIP" --strip-unneeded "/tmp/out_libs/$lib"
             echo "=== $lib ==="
