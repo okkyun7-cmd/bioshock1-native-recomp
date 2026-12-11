@@ -1564,18 +1564,20 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
           break;
         }
       }
-      if (dumpShaderGlsl || frameResolves_ == 8u || frameResolves_ == 9u) {
+      const bool isPartBlend = (primitive == 13u) || (blendControls[0] == 0x07060706u) ||
+                               (blendControls[0] == 0x01060106u);
+      if (dumpShaderGlsl || isPartBlend || frameResolves_ == 8u || frameResolves_ == 9u) {
         char spath[256];
         std::snprintf(spath, sizeof(spath),
-                      "/sdcard/Android/data/com.bioshock1.recomp/files/bs1_ps_d%u_%016llx.glsl",
-                      diagDrawIdx_, static_cast<unsigned long long>(ps->hash));
+                      "/sdcard/Android/data/com.bioshock1.recomp/files/bs1_ps_%016llx.glsl",
+                      static_cast<unsigned long long>(ps->hash));
         if (FILE* sf = std::fopen(spath, "wb")) {
           std::fwrite(ps->glslSource.data(), 1, ps->glslSource.size(), sf);
           std::fclose(sf);
         }
         std::snprintf(spath, sizeof(spath),
-                      "/sdcard/Android/data/com.bioshock1.recomp/files/bs1_vs_d%u_%016llx.glsl",
-                      diagDrawIdx_, static_cast<unsigned long long>(vs->hash));
+                      "/sdcard/Android/data/com.bioshock1.recomp/files/bs1_vs_%016llx.glsl",
+                      static_cast<unsigned long long>(vs->hash));
         if (FILE* sf = std::fopen(spath, "wb")) {
           std::fwrite(vs->glslSource.data(), 1, vs->glslSource.size(), sf);
           std::fclose(sf);
@@ -1590,15 +1592,19 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
         const uint32_t w1 = regs[fb + 1];
         const uint32_t w2 = regs[fb + 2];
         const uint32_t w3 = regs[fb + 3];
+        const uint32_t w4 = regs[fb + 4];
         const uint32_t w5 = regs[fb + 5];
         const auto* rs = resources_.ResolvedAt(w1 & 0xFFFFF000u);
+        const float* uvS = &drawConst_.texUvScale[fetch.slot >> 1u][(fetch.slot & 1u) ? 2u : 0u];
         std::fprintf(
             fp,
-            "  TEX s=%u dim=%u/%u base=0x%08x fmt=%u %ux%u sw=0x%03x sgn=0x%02x res=%d isD=%d "
-            "sc=(%.3f,%.3f,%.3f,%.3f) bi=(%.2f,%.2f,%.2f,%.2f) fl=0x%x\n",
+            "  TEX s=%u dim=%u/%u base=0x%08x fmt=%u %ux%u en=%u til=%u p=%u mip=%u/%u sw=0x%03x "
+            "sgn=0x%02x res=%d isD=%d uvs=(%.3f,%.3f) sc=(%.3f,%.3f,%.3f,%.3f) "
+            "bi=(%.2f,%.2f,%.2f,%.2f) fl=0x%x\n",
             fetch.slot, fetch.dimension, (w5 >> 9) & 3u, w1 & 0xFFFFF000u, w1 & 0x3Fu,
-            (w2 & 0x1FFFu) + 1u, ((w2 >> 13) & 0x1FFFu) + 1u, (w3 >> 1) & 0xFFFu,
-            (w0 >> 2) & 0xFFu, rs ? 1 : 0, (rs && rs->isDepth) ? 1 : 0,
+            (w2 & 0x1FFFu) + 1u, ((w2 >> 13) & 0x1FFFu) + 1u, (w1 >> 6) & 3u, (w0 >> 31) & 1u,
+            ((w0 >> 22) & 0x1FFu) * 32u, (w4 >> 6) & 0xFu, (w5 >> 11) & 1u, (w3 >> 1) & 0xFFFu,
+            (w0 >> 2) & 0xFFu, rs ? 1 : 0, (rs && rs->isDepth) ? 1 : 0, uvS[0], uvS[1],
             drawConst_.texScale[fetch.slot][0], drawConst_.texScale[fetch.slot][1],
             drawConst_.texScale[fetch.slot][2], drawConst_.texScale[fetch.slot][3],
             drawConst_.texBias[fetch.slot][0], drawConst_.texBias[fetch.slot][1],
