@@ -47,7 +47,15 @@ jobs:
           STRIP="$TC/llvm-strip"
           READELF="$TC/llvm-readelf"
 
-          mkdir -p /tmp/build/stubs /tmp/build/obj
+          mkdir -p /tmp/build/stubs /tmp/build/obj /tmp/build/gen/rex
+          cat > /tmp/build/gen/rex/version.h << 'EOF'
+          #pragma once
+          #define REXGLUE_VERSION_MAJOR 0
+          #define REXGLUE_VERSION_MINOR 11
+          #define REXGLUE_VERSION_PATCH 0
+          #define REXGLUE_VERSION_STRING "0.11.0"
+          #define REXGLUE_BUILD_IDENTITY "0.11.0"
+          EOF
           echo "" > /tmp/build/stubs/empty.c
           "$CC" -shared -Wl,-soname,librexgpu.so /tmp/build/stubs/empty.c -o /tmp/build/stubs/librexgpu.so
           "$CC" -shared -Wl,-soname,librexbase.so /tmp/build/stubs/empty.c -o /tmp/build/stubs/librexbase.so
@@ -57,8 +65,8 @@ jobs:
             -march=armv8.2-a+fp16+dotprod+crc
             -fPIC -fvisibility=hidden -fvisibility-inlines-hidden
             -D__ANDROID__
-            -DREXGLUE_BUILD_IDENTITY=\"0.11.0\"
             -Irenderer/src
+            -I/tmp/build/gen
             -I/tmp/rexglue-sdk/include
           )
 
@@ -72,14 +80,18 @@ jobs:
           )
 
           OBJS=()
+          PIDS=()
           for s in "${SRCS[@]}"; do
             base=$(basename "$s" .cpp)
             obj="/tmp/build/obj/${base}.o"
             echo "Compiling $s..."
             "$CXX" "${CXXFLAGS[@]}" -c "$s" -o "$obj" &
+            PIDS+=($!)
             OBJS+=("$obj")
           done
-          wait
+          for pid in "${PIDS[@]}"; do
+            wait "$pid"
+          done
 
           echo "Linking librexgpu-xenos-custom.so..."
           "$CXX" -shared \
