@@ -1864,33 +1864,20 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
   }
   bool refractProbeThis = false;
   float refractBefore[3][4] = {};
-  if (g_refractDiagFp && !depthOnly && psH != 0 && primaryColor &&
-      primaryColor->internalFormat == GL_RGBA16F && targetW >= 1200u && targetH >= 700u) {
-    for (const XenosGlsl::TextureFetch& fetch : ps->textureFetches) {
-      if (fetch.slot >= 32u) continue;
-      const uint32_t fb = kRegFetchConstants + fetch.slot * 6u;
-      const uint32_t tAddr = regs[fb + 1] & 0xFFFFF000u;
-      const auto* rs = resources_.ResolvedAt(tAddr);
-      if (rs && !rs->isDepth && rs->width >= 1200u) {
-        refractProbeThis = true;
-        break;
-      }
+  float refractTexPx[2][4] = {};
+  if (g_refractDiagFp && !depthOnly && psH != 0 && ps->hash == 0x026b136962fd4951ULL) {
+    refractProbeThis = true;
+    static const int kProbeY[3] = {66, 98, 165};
+    for (int p = 0; p < 3; ++p) {
+      glReadPixels(609, kProbeY[p], 1, 1, GL_RGBA, GL_FLOAT, refractBefore[p]);
     }
-    if (refractProbeThis) {
-      static const int kProbeY[3] = {66, 98, 165};
-      for (int p = 0; p < 3; ++p) {
-        glReadPixels(609, kProbeY[p], 1, 1, GL_RGBA, GL_FLOAT, refractBefore[p]);
-      }
-      auto dumpOnce = [&](uint64_t h, const char* kind, const std::string& src) {
-        for (uint32_t k = 0; k < g_refractDumpedCount; ++k) {
-          if (g_refractDumpedShaders[k] == h) return;
-        }
-        if (g_refractDumpedCount < 64u) g_refractDumpedShaders[g_refractDumpedCount++] = h;
-        std::fprintf(g_refractDiagFp, "=== SHADER %s %016llx ===\n%s\n=== END %s ===\n",
-                     kind, static_cast<unsigned long long>(h), src.c_str(), kind);
-      };
-      dumpOnce(vs->hash, "VS", vs->glslSource);
-      dumpOnce(ps->hash, "PS", ps->glslSource);
+    if (boundTex_[4]) {
+      glBindFramebuffer(GL_READ_FRAMEBUFFER, resolveFbo_);
+      glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, boundTex_[4], 0);
+      glReadPixels(609, 66, 1, 1, GL_RGBA, GL_FLOAT, refractTexPx[0]);
+      glReadPixels(609, 98, 1, 1, GL_RGBA, GL_FLOAT, refractTexPx[1]);
+      glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+      glBindFramebuffer(GL_READ_FRAMEBUFFER, drawFbo_);
     }
   }
 
@@ -1901,53 +1888,53 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
     for (int p = 0; p < 3; ++p) {
       glReadPixels(609, kProbeY[p], 1, 1, GL_RGBA, GL_FLOAT, after[p]);
     }
-    bool jumped = false;
-    for (int p = 0; p < 3; ++p) {
-      if (std::fabs(after[p][0] - refractBefore[p][0]) > 0.25f ||
-          std::fabs(after[p][1] - refractBefore[p][1]) > 0.25f ||
-          std::fabs(after[p][2] - refractBefore[p][2]) > 0.25f) {
-        jumped = true;
-      }
-    }
-    if (g_refractDiagFrames >= 238u || jumped) {
+    const bool broken = (after[0][0] < 10.0f && refractBefore[0][0] > 10.0f) ||
+                        (after[1][0] > 1.0f && refractBefore[1][0] < 0.5f);
+    if (g_refractDiagFrames == 239u || broken) {
       std::fprintf(
           g_refractDiagFp,
-          "REFRACT f=%llu d=%u prim=%u idx=%u vs=%016llx ps=%016llx bc0=0x%08x dc=0x%08x vte=0x%x "
-          "pGen=%d uboH=%d off=%zu | B0=(%.2f,%.2f,%.2f)->A0=(%.2f,%.2f,%.2f) "
-          "B1=(%.2f,%.2f,%.2f)->A1=(%.2f,%.2f,%.2f) B2=(%.2f,%.2f,%.2f)->A2=(%.2f,%.2f,%.2f)%s\n",
-          static_cast<unsigned long long>(g_refractCurFrame), g_refractFrameDrawIdx, primitive,
-          indexCount, static_cast<unsigned long long>(vs->hash),
-          static_cast<unsigned long long>(ps->hash), blendControls[0], depthControl, vteFlags,
-          pixelGenEnabled ? 1 : 0, uboHalf_, uboRingOffset_,
+          "WF f=%llu %s d=%u idx=%u idxBase=0x%08x baseV=%d vsD=%d psD=%d dD=%d uboH=%d off=%zu "
+          "tex4=%u smp4=%u | T4_0=(%.2f,%.2f,%.2f) T4_1=(%.2f,%.2f,%.2f) | "
+          "B0=(%.2f,%.2f,%.2f)->A0=(%.2f,%.2f,%.2f) B1=(%.2f,%.2f,%.2f)->A1=(%.2f,%.2f,%.2f)\n",
+          static_cast<unsigned long long>(g_refractCurFrame), broken ? "BROKEN" : "NORMAL",
+          g_refractFrameDrawIdx, indexCount, indexBase, static_cast<int>(regs[kRegIndexOffset]),
+          vsDirty ? 1 : 0, psDirty ? 1 : 0, drawDirty ? 1 : 0, uboHalf_, uboRingOffset_,
+          boundTex_[4], boundSampler_[4],
+          refractTexPx[0][0], refractTexPx[0][1], refractTexPx[0][2],
+          refractTexPx[1][0], refractTexPx[1][1], refractTexPx[1][2],
           refractBefore[0][0], refractBefore[0][1], refractBefore[0][2],
           after[0][0], after[0][1], after[0][2],
           refractBefore[1][0], refractBefore[1][1], refractBefore[1][2],
-          after[1][0], after[1][1], after[1][2],
-          refractBefore[2][0], refractBefore[2][1], refractBefore[2][2],
-          after[2][0], after[2][1], after[2][2], jumped ? " ***JUMP***" : "");
-      for (const XenosGlsl::TextureFetch& fetch : ps->textureFetches) {
-        if (fetch.slot >= 32u) continue;
-        const uint32_t fb = kRegFetchConstants + fetch.slot * 6u;
-        const uint32_t* w = &regs[fb];
-        std::fprintf(
-            g_refractDiagFp,
-            "  TEX s=%u w=(%08x %08x %08x %08x %08x %08x) clamp=(%u,%u) uvSc=(%.3f,%.3f)\n",
-            fetch.slot, w[0], w[1], w[2], w[3], w[4], w[5],
-            (w[0] >> 10) & 7u, (w[0] >> 13) & 7u,
-            drawConst_.texUvScale[fetch.slot >> 1u][(fetch.slot & 1u) ? 2u : 0u],
-            drawConst_.texUvScale[fetch.slot >> 1u][(fetch.slot & 1u) ? 3u : 1u]);
-      }
-      const size_t pn = ps->constantMap.empty() ? 16u : std::min<size_t>(ps->constantMap.size(), 16u);
-      for (size_t ci = 0; ci < pn; ++ci) {
-        const uint32_t regIdx = ps->constantMap.empty() ? static_cast<uint32_t>(ci) : ps->constantMap[ci];
-        const float* fv = reinterpret_cast<const float*>(&regs[kRegPixelConstants + regIdx * 4u]);
-        std::fprintf(g_refractDiagFp, "  PC[%u]=(%.4g,%.4g,%.4g,%.4g)", regIdx, fv[0], fv[1], fv[2], fv[3]);
+          after[1][0], after[1][1], after[1][2]);
+      std::fprintf(g_refractDiagFp, "  BTEX=(%u,%u,%u,%u,%u,%u) BSMP=(%u,%u,%u,%u,%u,%u)\n",
+                   boundTex_[0], boundTex_[1], boundTex_[2], boundTex_[3], boundTex_[4], boundTex_[5],
+                   boundSampler_[0], boundSampler_[1], boundSampler_[2], boundSampler_[3],
+                   boundSampler_[4], boundSampler_[5]);
+      std::fprintf(g_refractDiagFp, "  SSBO0=(%u,%zu,%zu) SSBO1=(%u,%zu,%zu) SSBO2=(%u,%zu,%zu) SSBO3=(%u,%zu,%zu)\n",
+                   boundSsbo_[0], boundSsboOff_[0], boundSsboSize_[0],
+                   boundSsbo_[1], boundSsboOff_[1], boundSsboSize_[1],
+                   boundSsbo_[2], boundSsboOff_[2], boundSsboSize_[2],
+                   boundSsbo_[3], boundSsboOff_[3], boundSsboSize_[3]);
+      for (size_t ci = 0; ci < vs->constantMap.size(); ++ci) {
+        const uint32_t ri = vs->constantMap[ci];
+        const float* fv = reinterpret_cast<const float*>(&regs[kRegVertexConstants + ri * 4u]);
+        std::fprintf(g_refractDiagFp, "  VC[%zu->%u]=(%.5g,%.5g,%.5g,%.5g)", ci, ri, fv[0], fv[1], fv[2], fv[3]);
       }
       std::fprintf(g_refractDiagFp, "\n");
-      if (jumped) {
-        ++g_refractCaught;
-        std::fflush(g_refractDiagFp);
+      for (size_t ci = 0; ci < ps->constantMap.size(); ++ci) {
+        const uint32_t ri = ps->constantMap[ci];
+        const float* fv = reinterpret_cast<const float*>(&regs[kRegPixelConstants + ri * 4u]);
+        std::fprintf(g_refractDiagFp, "  PC[%zu->%u]=(%.5g,%.5g,%.5g,%.5g)", ci, ri, fv[0], fv[1], fv[2], fv[3]);
       }
+      std::fprintf(g_refractDiagFp, "\n");
+      std::fprintf(g_refractDiagFp, "  VP=(%.2f,%.2f,%.2f,%.2f) OFF=(%.2f,%.2f) TGT=(%.1f,%.1f) uv0=(%.4f,%.4f)\n",
+                   drawConst_.viewportScale[0], drawConst_.viewportScale[1],
+                   drawConst_.viewportOffset[0], drawConst_.viewportOffset[1],
+                   drawConst_.targetSize[0], drawConst_.targetSize[1],
+                   drawConst_.texUvScale[0][0], drawConst_.texUvScale[0][1],
+                   drawConst_.texScale[0][0], drawConst_.texBias[0][0]);
+      std::fflush(g_refractDiagFp);
+      if (broken) ++g_refractCaught;
     }
   };
 
