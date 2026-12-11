@@ -42,6 +42,7 @@ class Gles3Shaders {
     uint32_t interpolators = 0;
     bool writesDepth = false;
     bool usesKill = false;
+    bool usesTexSize = false;
   };
 
   void Initialize(const std::filesystem::path& cacheDir, EGLDisplay display = EGL_NO_DISPLAY,

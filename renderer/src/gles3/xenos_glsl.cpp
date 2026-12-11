@@ -350,7 +350,7 @@ struct Translator {
     if (needVec) {
       switch (vectorOpcode) {
         case 0:  vector = Format("(%s + %s)", a.c_str(), b.c_str()); break;
-        case 1:  usesMulL = true; vector = Format("mulL(%s, %s)", a.c_str(), b.c_str()); break;
+        case 1:  vector = Format("(%s * %s)", a.c_str(), b.c_str()); break;
         case 2:  vector = Format("max(%s, %s)", a.c_str(), b.c_str()); break;
         case 3:  vector = Format("min(%s, %s)", a.c_str(), b.c_str()); break;
         case 4:  vector = Format("vec4(equal(%s, %s))", a.c_str(), b.c_str()); break;
@@ -360,13 +360,13 @@ struct Translator {
         case 8:  vector = Format("fract(%s)", a.c_str()); break;
         case 9:  vector = Format("trunc(%s)", a.c_str()); break;
         case 10: vector = Format("floor(%s)", a.c_str()); break;
-        case 11: usesMulL = true; vector = Format("(mulL(%s, %s) + %s)", a.c_str(), b.c_str(), c.c_str()); break;
+        case 11: vector = Format("(%s * %s + %s)", a.c_str(), b.c_str(), c.c_str()); break;
         case 12: vector = Format("mix(%s, %s, equal(%s, vec4(0.0)))", c.c_str(), b.c_str(), a.c_str()); break;
         case 13: vector = Format("mix(%s, %s, greaterThanEqual(%s, vec4(0.0)))", c.c_str(), b.c_str(), a.c_str()); break;
         case 14: vector = Format("mix(%s, %s, greaterThan(%s, vec4(0.0)))", c.c_str(), b.c_str(), a.c_str()); break;
-        case 15: usesMulL = true; vector = Format("vec4(dot(mulL(%s, %s), vec4(1.0)))", a.c_str(), b.c_str()); break;
-        case 16: usesMulL = true; vector = Format("vec4(dot(mulL(%s, %s).xyz, vec3(1.0)))", a.c_str(), b.c_str()); break;
-        case 17: usesMulL = true; vector = Format("vec4(dot(mulL(%s, %s).xy, vec2(1.0)) + (%s).x)", a.c_str(), b.c_str(), c.c_str()); break;
+        case 15: vector = Format("vec4(dot(%s, %s))", a.c_str(), b.c_str()); break;
+        case 16: vector = Format("vec4(dot((%s).xyz, (%s).xyz))", a.c_str(), b.c_str()); break;
+        case 17: vector = Format("vec4(dot((%s).xy, (%s).xy) + (%s).x)", a.c_str(), b.c_str(), c.c_str()); break;
         case 18: usesCubeMap = true; vector = Format("cubeMap(%s, %s)", a.c_str(), b.c_str()); break;
         case 19: usesMax4 = true; vector = Format("vec4(max4(%s))", a.c_str()); break;
         case 20:
@@ -428,8 +428,8 @@ struct Translator {
       switch (scalarOpcode) {
         case 0:  scalar = Format("(%s + %s)", sa.c_str(), sb.c_str()); break;
         case 1:  usesPs = true; scalar = Format("(%s + ps)", s1.c_str()); break;
-        case 2:  usesMulL1 = true; scalar = Format("mulL1(%s, %s)", sa.c_str(), sb.c_str()); break;
-        case 3:  usesPs = true; usesMulL1 = true; scalar = Format("mulL1(%s, ps)", s1.c_str()); break;
+        case 2:  scalar = Format("(%s * %s)", sa.c_str(), sb.c_str()); break;
+        case 3:  usesPs = true; scalar = Format("(%s * ps)", s1.c_str()); break;
         case 4:
           usesPs = true;
           usesHuge = true;
@@ -488,7 +488,7 @@ struct Translator {
         case 37: scalar = Format("(%s >= 0.0 ? 1.0 : 0.0)", s1.c_str()); scalarKill = true; break;
         case 38: scalar = Format("(%s != 0.0 ? 1.0 : 0.0)", s1.c_str()); scalarKill = true; break;
         case 39: scalar = Format("(%s == 1.0 ? 1.0 : 0.0)", s1.c_str()); scalarKill = true; break;
-        case 40: scalar = Format("sqrt(%s)", s1.c_str()); break;
+        case 40: scalar = Format("sqrt(max(%s, 0.0))", s1.c_str()); break;
         case 42:
         case 43:
         case 44:
@@ -512,12 +512,7 @@ struct Translator {
             other = "(-" + other + ")";
           }
           const char* op = scalarOpcode < 44 ? "*" : scalarOpcode < 46 ? "+" : "-";
-          if (scalarOpcode < 44) {
-            usesMulL1 = true;
-            scalar = Format("mulL1(%s, %s)", constant.c_str(), other.c_str());
-          } else {
-            scalar = Format("(%s %s %s)", constant.c_str(), op, other.c_str());
-          }
+          scalar = Format("(%s %s %s)", constant.c_str(), op, other.c_str());
           break;
         }
         case 48: scalar = Format("sin(%s)", s1.c_str()); break;
@@ -856,6 +851,7 @@ struct Translator {
         MarkTempRead(srcR,
                      static_cast<uint8_t>((1u << (srcSwizzle & 3u)) |
                                           (1u << ((srcSwizzle >> 2) & 3u))));
+        out.usesTexSize = true;
         Line(Format("fetched = vec4(fract(%s * texSize[%u].xy - 0.5), 0.0, 0.0);",
                     coordinate.c_str(), slot));
       } else if (opcode != 25 && opcode != 26) {
@@ -920,11 +916,13 @@ struct Translator {
       location = Format("cubeDirection(%s)", coordinate.c_str());
     } else {
       const char* uvSwiz = (slot & 1u) ? "zw" : "xy";
+      if (unnormalised) out.usesTexSize = true;
       location = unnormalised
                      ? Format("((%s).xy * %s.zw)", coordinate.c_str(), size.c_str())
                      : Format("((%s).xy * texUvScale[%u].%s)", coordinate.c_str(), slot >> 1u, uvSwiz);
     }
     if (dimension != 3 && (offsetX != 0 || offsetY != 0)) {
+      out.usesTexSize = true;
       location = Format("(%s + vec2(%.4f, %.4f) * %s.zw)", location.c_str(), offsetX * 0.5,
                         offsetY * 0.5, size.c_str());
     }
@@ -1575,7 +1573,7 @@ void SetVertexTextureBuffers(bool enabled) { g_vertexTextureBuffers = enabled; }
 bool VertexTextureBuffers() { return g_vertexTextureBuffers; }
 
 uint64_t Version() {
-  static const char* const tag = "bs1-xenos-glsl-es320-v17-loop-export";
+  static const char* const tag = "bs1-xenos-glsl-es320-v18-adreno-fma-opt";
   uint64_t hash = 14695981039346656037ULL;
   for (const char* p = tag; *p; ++p) {
     hash ^= static_cast<unsigned char>(*p);
@@ -1745,30 +1743,30 @@ Translation Translate(const std::vector<uint32_t>& words, bool pixel) {
   }
   if (translator.usesHuge) {
     if (useMediump) {
-      glsl += "#ifdef BS1_HIGHP\nconst highp float kHuge = 3.402823466e38;\n#else\nconst highp float kHuge = 65000.0;\n#endif\n";
+      glsl += "#ifdef BS1_HIGHP\nconst highp float kHuge = 1.0e15;\n#else\nconst highp float kHuge = 65000.0;\n#endif\n";
     } else {
-      glsl += "const highp float kHuge = 3.402823466e38;\n";
+      glsl += "const highp float kHuge = 1.0e15;\n";
     }
   }
   if (translator.usesSafeExp2) {
     if (useMediump) {
-      glsl += "#ifdef BS1_HIGHP\nhighp float safeExp2(highp float x) { return exp2(x); }\n#else\nhighp float safeExp2(highp float x) { return exp2(min(x, 15.9)); }\n#endif\n";
+      glsl += "#ifdef BS1_HIGHP\nhighp float safeExp2(highp float x) { return exp2(min(x, 50.0)); }\n#else\nhighp float safeExp2(highp float x) { return exp2(min(x, 15.9)); }\n#endif\n";
     } else {
-      glsl += "highp float safeExp2(highp float x) { return exp2(x); }\n";
+      glsl += "highp float safeExp2(highp float x) { return exp2(min(x, 50.0)); }\n";
     }
   }
   if (translator.usesSafeRcp) {
     if (useMediump) {
-      glsl += "#ifdef BS1_HIGHP\nhighp float safeRcp(highp float x) { return 1.0 / x; }\n#else\nhighp float safeRcp(highp float x) { return clamp(1.0 / x, -65000.0, 65000.0); }\n#endif\n";
+      glsl += "#ifdef BS1_HIGHP\nhighp float safeRcp(highp float x) { return x == 0.0 ? 1.0e15 : clamp(1.0 / x, -1.0e15, 1.0e15); }\n#else\nhighp float safeRcp(highp float x) { return clamp(1.0 / x, -65000.0, 65000.0); }\n#endif\n";
     } else {
-      glsl += "highp float safeRcp(highp float x) { return 1.0 / x; }\n";
+      glsl += "highp float safeRcp(highp float x) { return x == 0.0 ? 1.0e15 : clamp(1.0 / x, -1.0e15, 1.0e15); }\n";
     }
   }
   if (translator.usesSafeRsq) {
     if (useMediump) {
-      glsl += "#ifdef BS1_HIGHP\nhighp float safeRsq(highp float x) { return inversesqrt(x); }\n#else\nhighp float safeRsq(highp float x) { return inversesqrt(max(x, 2.5e-10)); }\n#endif\n";
+      glsl += "#ifdef BS1_HIGHP\nhighp float safeRsq(highp float x) { return inversesqrt(max(x, 1.0e-30)); }\n#else\nhighp float safeRsq(highp float x) { return inversesqrt(max(x, 2.5e-10)); }\n#endif\n";
     } else {
-      glsl += "highp float safeRsq(highp float x) { return inversesqrt(x); }\n";
+      glsl += "highp float safeRsq(highp float x) { return inversesqrt(max(x, 1.0e-30)); }\n";
     }
   }
   if (translator.usesCubeMap) {
@@ -1805,15 +1803,24 @@ Translation Translate(const std::vector<uint32_t>& words, bool pixel) {
     glsl +=
         "vec4 textureAdjust(uint slot, vec4 v) {\n"
         "    uint fl = texFlags[slot >> 2u][slot & 3u];\n"
+        "    if (fl == 0u) return v * texScale[slot] + texBias[slot];\n"
         "    uint cm = fl & 3u;\n"
-        "    if (cm == 1u) v = clamp(v, 0.0, 1.0);\n"
-        "    else if (cm == 2u) v = clamp(v, -1.0, 1.0);\n"
+        "    bool postClamp = (fl & 0x40u) != 0u;\n"
+        "    if (!postClamp) {\n"
+        "        if (cm == 1u) v = clamp(v, 0.0, 1.0);\n"
+        "        else if (cm == 2u) v = clamp(v, -1.0, 1.0);\n"
+        "    }\n"
         "    if ((fl & 0x3Cu) != 0u) {\n"
         "        vec4 a = abs(v);\n"
         "        vec4 lin = a * (a * (a * 0.305306011 + 0.682171111) + 0.012522878);\n"
         "        v = mix(v, lin, bvec4((fl & 4u) != 0u, (fl & 8u) != 0u, (fl & 16u) != 0u, (fl & 32u) != 0u));\n"
         "    }\n"
-        "    return v * texScale[slot] + texBias[slot];\n"
+        "    v = v * texScale[slot] + texBias[slot];\n"
+        "    if (postClamp) {\n"
+        "        if (cm == 1u) v = clamp(v, 0.0, 1.0);\n"
+        "        else if (cm == 2u) v = clamp(v, -1.0, 1.0);\n"
+        "    }\n"
+        "    return v;\n"
         "}\n";
   }
 

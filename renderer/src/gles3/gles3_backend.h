@@ -40,7 +40,8 @@ class Gles3Backend {
 
   bool BeginFrame(uint64_t frame);
   bool ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_t indexBase,
-                   rex::IPhysicalMemory* memory);
+                   rex::IPhysicalMemory* memory, uint32_t vsConstGen = 0, uint32_t psConstGen = 0,
+                   uint32_t boolConstGen = 0);
   bool ExecuteResolve(const uint32_t* regs);
   void ExecutePresent(uint32_t fbAddr, uint32_t fbWidth, uint32_t fbHeight, bool useLanczos,
                       bool letterbox, bool vsync, const uint32_t* gammaLut, uint64_t gammaVersion,
@@ -151,7 +152,7 @@ class Gles3Backend {
   GLuint resolveFbo_ = 0;
   GLuint uboRing_ = 0;
   uint8_t* uboRingPtr_ = nullptr;
-  size_t uboRingSize_ = 16u * 1024u * 1024u;
+  size_t uboRingSize_ = 32u * 1024u * 1024u;
   size_t uboRingOffset_ = 0;
   size_t uboAlign_ = 256;
   GLsync uboHalfFence_[2] = {nullptr, nullptr};
@@ -223,13 +224,19 @@ class Gles3Backend {
   int32_t lastScissor_[4] = {0, 0, 0, 0};
   bool lastScissorEnabled_ = false;
   bool boolsValid_ = false;
+  uint32_t lastBoolConstGen_ = 0;
   uint32_t lastBools_[40] = {};
   bool drawConstValid_ = false;
+  bool drawConstTexSizeDirty_ = false;
   DrawConstantsCpu lastDrawConst_{};
   bool vsFloatsValid_ = false;
+  Gles3Shaders::Handle lastVsConstH_ = 0;
+  uint32_t lastVsConstGen_ = 0;
   size_t lastVsFloatBytes_ = 0;
   float lastVsFloats_[256 * 4] = {};
   bool psFloatsValid_ = false;
+  Gles3Shaders::Handle lastPsConstH_ = 0;
+  uint32_t lastPsConstGen_ = 0;
   size_t lastPsFloatBytes_ = 0;
   float lastPsFloats_[256 * 4] = {};
 

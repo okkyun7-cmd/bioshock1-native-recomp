@@ -594,6 +594,7 @@ Gles3Shaders::Handle Gles3Shaders::Intern(const uint32_t* words, uint32_t count,
   stage.interpolators = tr.interpolators;
   stage.writesDepth = tr.writesDepth;
   stage.usesKill = tr.usesKill;
+  stage.usesTexSize = tr.usesTexSize;
   stage.glslSource = std::move(tr.glsl);
   return h;
 }

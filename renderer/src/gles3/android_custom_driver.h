@@ -105,6 +105,12 @@ class CustomXenosGraphicsDriver final : public rex::gpu::IXenosGraphicsDriver {
   bool ExecuteDrawPacket(DwordReader& reader, uint32_t countRemaining, bool hasVizQuery);
 
   void HandleLutWrite(uint32_t index, uint32_t value);
+  inline void MarkRegsWritten(uint32_t start, uint32_t count) {
+    const uint32_t end = start + count;
+    if (start < 0x4400u && end > 0x4000u) ++vsConstGen_;
+    if (start < 0x4800u && end > 0x4400u) ++psConstGen_;
+    if (start < 0x4928u && end > 0x4900u) ++boolConstGen_;
+  }
   void SyncCoherency();
   void StorePhysical32Host(uint32_t physAddr, uint32_t value);
   void StorePhysical32GpuSwap(uint32_t physAddr, uint32_t value, uint32_t endian);
@@ -135,6 +141,9 @@ class CustomXenosGraphicsDriver final : public rex::gpu::IXenosGraphicsDriver {
   std::atomic<uint32_t> counter_{0};
 
   std::array<uint32_t, 0x5000> registers_{};
+  uint32_t vsConstGen_ = 1;
+  uint32_t psConstGen_ = 1;
+  uint32_t boolConstGen_ = 1;
   uint64_t binMask_ = 0xFFFFFFFFFFFFFFFFULL;
   uint64_t binSelect_ = 0xFFFFFFFFFFFFFFFFULL;
 

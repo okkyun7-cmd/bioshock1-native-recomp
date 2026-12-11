@@ -112,6 +112,9 @@ rex::Result<void> CustomXenosGraphicsDriver::AttachTitle(const rex::TitleInfo& i
   interrupts_ = &interrupts;
 
   registers_.fill(0);
+  ++vsConstGen_;
+  ++psConstGen_;
+  ++boolConstGen_;
   binMask_ = 0xFFFFFFFFFFFFFFFFULL;
   binSelect_ = 0xFFFFFFFFFFFFFFFFULL;
   ringAddress_ = 0;
@@ -222,6 +225,7 @@ void CustomXenosGraphicsDriver::WriteRegister(rex::u32 index, rex::u32 value) {
   }
   if (index >= registers_.size()) return;
   registers_[index] = value;
+  MarkRegsWritten(index, 1u);
 
   if (index >= static_cast<uint32_t>(Reg::SCRATCH_REG0) &&
       index <= static_cast<uint32_t>(Reg::SCRATCH_REG7)) {
@@ -485,6 +489,7 @@ bool CustomXenosGraphicsDriver::ExecuteType0(DwordReader& reader, uint32_t packe
   const bool oneReg = ((packet >> 15) & 1u) != 0;
   if (!oneReg && baseIndex >= 0x2000u && baseIndex + count <= registers_.size()) {
     reader.ReadSwapBulk(&registers_[baseIndex], count);
+    MarkRegsWritten(baseIndex, count);
     return true;
   }
   for (uint32_t i = 0; i < count; ++i) {
@@ -547,7 +552,8 @@ bool CustomXenosGraphicsDriver::ExecuteDrawPacket(DwordReader& reader, uint32_t 
     ++g_profResolves;
   } else if (mode != 0u) {
     const auto t0 = std::chrono::steady_clock::now();
-    backend_.ExecuteDraw(registers_.data(), initiator, indexBase, memory_);
+    backend_.ExecuteDraw(registers_.data(), initiator, indexBase, memory_, vsConstGen_, psConstGen_,
+                         boolConstGen_);
     const auto t1 = std::chrono::steady_clock::now();
     g_profDrawMs += std::chrono::duration<double, std::milli>(t1 - t0).count();
     ++g_profDraws;
@@ -896,6 +902,7 @@ bool CustomXenosGraphicsDriver::ExecuteType3(DwordReader& reader, uint32_t packe
       const uint32_t dst = base + index;
       if (dst + n <= registers_.size()) {
         reader.ReadSwapBulk(&registers_[dst], n);
+        MarkRegsWritten(dst, n);
       } else {
         for (uint32_t i = 0; i < n; ++i) WriteRegister(dst + i, reader.ReadSwap());
       }
@@ -909,6 +916,7 @@ bool CustomXenosGraphicsDriver::ExecuteType3(DwordReader& reader, uint32_t packe
       const uint32_t n = count - 1u;
       if (index >= 0x2000u && index + n <= registers_.size()) {
         reader.ReadSwapBulk(&registers_[index], n);
+        MarkRegsWritten(index, n);
       } else {
         for (uint32_t i = 0; i < n; ++i) WriteRegister(index + i, reader.ReadSwap());
       }
@@ -936,6 +944,7 @@ bool CustomXenosGraphicsDriver::ExecuteType3(DwordReader& reader, uint32_t packe
           if (dst + sizeDwords <= registers_.size()) {
             uint32_t* out = &registers_[dst];
             for (uint32_t i = 0; i < sizeDwords; ++i) out[i] = ByteSwap32(src[i]);
+            MarkRegsWritten(dst, sizeDwords);
           } else {
             for (uint32_t i = 0; i < sizeDwords; ++i) WriteRegister(dst + i, ByteSwap32(src[i]));
           }

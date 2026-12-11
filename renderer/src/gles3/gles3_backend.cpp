@@ -747,7 +747,8 @@ void Gles3Backend::ApplyRasterizerState(uint32_t suScModeControl, uint32_t clipC
 }
 
 bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_t indexBase,
-                               rex::IPhysicalMemory* memory) {
+                               rex::IPhysicalMemory* memory, uint32_t vsConstGen,
+                               uint32_t psConstGen, uint32_t boolConstGen) {
   const bool sampleBreak = sampleDrawBreak_ && !gpuProfActive_;
   auto sampleNowMs = []() {
     return std::chrono::duration<double, std::milli>(
@@ -1018,12 +1019,20 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
   }
   if (targetW == 0 || targetH == 0) return false;
 
-  const int32_t sx0 = std::max(0, static_cast<int32_t>(std::lround((static_cast<int32_t>(tl & 0x7FFFu) + offX) * scaleX)));
-  const int32_t sy0 = std::max(0, static_cast<int32_t>(std::lround((static_cast<int32_t>((tl >> 16) & 0x7FFFu) + offY) * scaleY)));
-  const int32_t sx1 = std::min(static_cast<int32_t>(targetW),
-                               static_cast<int32_t>(std::lround((static_cast<int32_t>(br & 0x7FFFu) + offX) * scaleX)));
-  const int32_t sy1 = std::min(static_cast<int32_t>(targetH),
-                               static_cast<int32_t>(std::lround((static_cast<int32_t>((br >> 16) & 0x7FFFu) + offY) * scaleY)));
+  int32_t sx0, sy0, sx1, sy1;
+  if (scaleX == 1.0f && scaleY == 1.0f) {
+    sx0 = std::max<int32_t>(0, static_cast<int32_t>(tl & 0x7FFFu) + offX);
+    sy0 = std::max<int32_t>(0, static_cast<int32_t>((tl >> 16) & 0x7FFFu) + offY);
+    sx1 = std::min<int32_t>(static_cast<int32_t>(targetW), static_cast<int32_t>(br & 0x7FFFu) + offX);
+    sy1 = std::min<int32_t>(static_cast<int32_t>(targetH), static_cast<int32_t>((br >> 16) & 0x7FFFu) + offY);
+  } else {
+    sx0 = std::max(0, static_cast<int32_t>(std::lround((static_cast<int32_t>(tl & 0x7FFFu) + offX) * scaleX)));
+    sy0 = std::max(0, static_cast<int32_t>(std::lround((static_cast<int32_t>((tl >> 16) & 0x7FFFu) + offY) * scaleY)));
+    sx1 = std::min(static_cast<int32_t>(targetW),
+                   static_cast<int32_t>(std::lround((static_cast<int32_t>(br & 0x7FFFu) + offX) * scaleX)));
+    sy1 = std::min(static_cast<int32_t>(targetH),
+                   static_cast<int32_t>(std::lround((static_cast<int32_t>((br >> 16) & 0x7FFFu) + offY) * scaleY)));
+  }
   if (sx1 <= sx0 || sy1 <= sy0) return false;
 
   // Bind draw FBO & prevent SRV/RTV read-write hazards.
@@ -1336,7 +1345,7 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
           drawConst_.texSize[fetch.slot][1] = ts1;
           drawConst_.texSize[fetch.slot][2] = ts2;
           drawConst_.texSize[fetch.slot][3] = ts3;
-          drawConstModified = true;
+          drawConstTexSizeDirty_ = true;
         }
         // Scale normalized UVs when a resolved texture was padded to Xenos EDRAM tile height
         // (e.g. BioShock's 320x180 bloom/DOF buffer resolved as 320x184 across 18 ping-pong passes).
@@ -1576,14 +1585,38 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
             drawConst_.texBias[fetch.slot][2], drawConst_.texBias[fetch.slot][3],
             drawConst_.texFlags[fetch.slot >> 2u][fetch.slot & 3u]);
       }
-      if (blendControls[0] != 0x00010001u || rectangles) {
-        const size_t n = ps->constantMap.empty() ? 8u : std::min<size_t>(ps->constantMap.size(), 8u);
+      const bool isWaterPuddle = (vs->hash == 0x34205290096177eeULL);
+      if (blendControls[0] != 0x00010001u || rectangles || isWaterPuddle) {
+        const size_t maxC = isWaterPuddle ? 32u : 8u;
+        const size_t n = ps->constantMap.empty() ? maxC : std::min<size_t>(ps->constantMap.size(), maxC);
         for (size_t ci = 0; ci < n; ++ci) {
           const uint32_t regIdx = ps->constantMap.empty() ? static_cast<uint32_t>(ci) : ps->constantMap[ci];
           const float* fv = reinterpret_cast<const float*>(&regs[kRegPixelConstants + regIdx * 4u]);
           std::fprintf(fp, "  PC[%u]=(%.4g,%.4g,%.4g,%.4g)", regIdx, fv[0], fv[1], fv[2], fv[3]);
         }
         if (n > 0) std::fprintf(fp, "\n");
+      }
+      if (isWaterPuddle) {
+        static uint64_t s_dumpedPs[16] = {};
+        static uint32_t s_dumpedCount = 0;
+        bool seen = false;
+        for (uint32_t di = 0; di < s_dumpedCount; ++di) {
+          if (s_dumpedPs[di] == ps->hash) { seen = true; break; }
+        }
+        if (!seen && s_dumpedCount < 16u) {
+          s_dumpedPs[s_dumpedCount++] = ps->hash;
+          FILE* sfp = std::fopen("/sdcard/Android/data/com.bioshock1.recomp/files/bs1_water_ps.txt",
+                                 s_dumpedCount == 1u ? "w" : "a");
+          if (sfp) {
+            if (s_dumpedCount == 1u) {
+              std::fprintf(sfp, "=== VS %016llx ===\n%s\n",
+                           static_cast<unsigned long long>(vs->hash), vs->glslSource.c_str());
+            }
+            std::fprintf(sfp, "=== PS %016llx ===\n%s\n",
+                         static_cast<unsigned long long>(ps->hash), ps->glslSource.c_str());
+            std::fclose(sfp);
+          }
+        }
       }
     }
   }
@@ -1651,49 +1684,67 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
     return (v + uboAlign_ - 1u) & ~(uboAlign_ - 1u);
   };
 
-  size_t vsBytes = 0;
-  const void* vsSrc = nullptr;
-  if (vs->constantMap.empty()) {
-    vsBytes = 256u * 16u;
-    vsSrc = &regs[kRegVertexConstants];
-  } else {
-    const size_t n = std::min<size_t>(vs->constantMap.size(), 256u);
-    for (size_t i = 0; i < n; ++i) {
-      std::memcpy(&packedVsFloats_[i * 4], &regs[kRegVertexConstants + vs->constantMap[i] * 4u], 16);
-    }
-    vsBytes = n * 16u;
-    vsSrc = packedVsFloats_;
-  }
-  bool vsDirty = !vsFloatsValid_ || lastVsFloatBytes_ != vsBytes ||
-                 (vsBytes > 0 && std::memcmp(lastVsFloats_, vsSrc, vsBytes) != 0);
-
-  size_t psBytes = 0;
-  const void* psSrc = nullptr;
-  if (psH) {
-    if (ps->constantMap.empty()) {
-      psBytes = 256u * 16u;
-      psSrc = &regs[kRegPixelConstants];
+  size_t vsBytes = lastVsFloatBytes_;
+  const void* vsSrc = lastVsFloats_;
+  bool vsDirty = false;
+  if (!vsFloatsValid_ || vsH != lastVsConstH_ || vsConstGen == 0u || vsConstGen != lastVsConstGen_) {
+    if (vs->constantMap.empty()) {
+      vsBytes = 256u * 16u;
+      vsSrc = &regs[kRegVertexConstants];
     } else {
-      const size_t n = std::min<size_t>(ps->constantMap.size(), 256u);
+      const size_t n = std::min<size_t>(vs->constantMap.size(), 256u);
       for (size_t i = 0; i < n; ++i) {
-        std::memcpy(&packedPsFloats_[i * 4], &regs[kRegPixelConstants + ps->constantMap[i] * 4u], 16);
+        std::memcpy(&packedVsFloats_[i * 4], &regs[kRegVertexConstants + vs->constantMap[i] * 4u], 16);
       }
-      psBytes = n * 16u;
-      psSrc = packedPsFloats_;
+      vsBytes = n * 16u;
+      vsSrc = packedVsFloats_;
     }
+    vsDirty = !vsFloatsValid_ || lastVsFloatBytes_ != vsBytes ||
+              (vsBytes > 0 && std::memcmp(lastVsFloats_, vsSrc, vsBytes) != 0);
+    lastVsConstH_ = vsH;
+    lastVsConstGen_ = vsConstGen;
   }
-  bool psDirty = psH != 0 && (!psFloatsValid_ || lastPsFloatBytes_ != psBytes ||
-                              (psBytes > 0 && std::memcmp(lastPsFloats_, psSrc, psBytes) != 0));
+
+  size_t psBytes = lastPsFloatBytes_;
+  const void* psSrc = lastPsFloats_;
+  bool psDirty = false;
+  if (psH) {
+    if (!psFloatsValid_ || psH != lastPsConstH_ || psConstGen == 0u || psConstGen != lastPsConstGen_) {
+      if (ps->constantMap.empty()) {
+        psBytes = 256u * 16u;
+        psSrc = &regs[kRegPixelConstants];
+      } else {
+        const size_t n = std::min<size_t>(ps->constantMap.size(), 256u);
+        for (size_t i = 0; i < n; ++i) {
+          std::memcpy(&packedPsFloats_[i * 4], &regs[kRegPixelConstants + ps->constantMap[i] * 4u], 16);
+        }
+        psBytes = n * 16u;
+        psSrc = packedPsFloats_;
+      }
+      psDirty = !psFloatsValid_ || lastPsFloatBytes_ != psBytes ||
+                (psBytes > 0 && std::memcmp(lastPsFloats_, psSrc, psBytes) != 0);
+      lastPsConstH_ = psH;
+      lastPsConstGen_ = psConstGen;
+    }
+  } else {
+    psBytes = 0;
+    psSrc = nullptr;
+  }
 
   constexpr size_t kBoolsBytes = 40u * 4u;
-  bool boolsDirty =
-      !boolsValid_ || std::memcmp(lastBools_, &regs[kRegBoolConstants], kBoolsBytes) != 0;
+  bool boolsDirty = false;
+  if (!boolsValid_ || boolConstGen == 0u || boolConstGen != lastBoolConstGen_) {
+    boolsDirty =
+        !boolsValid_ || std::memcmp(lastBools_, &regs[kRegBoolConstants], kBoolsBytes) != 0;
+    lastBoolConstGen_ = boolConstGen;
+  }
 
   constexpr size_t kDrawBytes = sizeof(DrawConstantsCpu);
-  // texSize[32], textureAdjustment[32], and vbSlice[16] (1,280 of 1,376 bytes) already set
-  // drawConstModified when changed; only compare the 96-byte header/footer here!
+  const bool drawUsesTexSize = vs->usesTexSize || (psH != 0 && ps->usesTexSize);
+  // texSize[32] only matters to shaders that actually read it (unnormalised/offset/getWeights);
+  // texScale/texBias/texFlags/texUvScale/vbSlice already set drawConstModified when changed.
   bool drawDirty =
-      !drawConstValid_ || drawConstModified ||
+      !drawConstValid_ || drawConstModified || (drawConstTexSizeDirty_ && drawUsesTexSize) ||
       std::memcmp(&lastDrawConst_.viewportScale, &drawConst_.viewportScale, 64u) != 0 ||
       std::memcmp(&lastDrawConst_.pixelGen, &drawConst_.pixelGen, 32u) != 0;
 
@@ -1757,7 +1808,7 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
         vsOff = baseOff + cur;
         if (vsBytes > 0) {
           std::memcpy(mapped + cur, vsSrc, vsBytes);
-          std::memcpy(lastVsFloats_, vsSrc, vsBytes);
+          if (vsSrc != lastVsFloats_) std::memcpy(lastVsFloats_, vsSrc, vsBytes);
         }
         lastVsFloatBytes_ = vsBytes;
         vsFloatsValid_ = true;
@@ -1767,7 +1818,7 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
         psOff = baseOff + cur;
         if (psBytes > 0) {
           std::memcpy(mapped + cur, psSrc, psBytes);
-          std::memcpy(lastPsFloats_, psSrc, psBytes);
+          if (psSrc != lastPsFloats_) std::memcpy(lastPsFloats_, psSrc, psBytes);
         }
         lastPsFloatBytes_ = psBytes;
         psFloatsValid_ = true;
@@ -1786,6 +1837,7 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
         std::memcpy(&lastDrawConst_.viewportScale, &drawConst_.viewportScale, 64u);
         std::memcpy(&lastDrawConst_.pixelGen, &drawConst_.pixelGen, 32u);
         drawConstValid_ = true;
+        drawConstTexSizeDirty_ = false;
         cur += drawSlot;
       }
       if (!uboRingPtr_) {
@@ -2281,6 +2333,15 @@ bool Gles3Backend::ExecuteResolve(const uint32_t* regs) {
             clampMode = 0.0f;
             clampModeI = 0u;
           }
+          // Xenos 7e3 RTs (format 3 / 12) are already clamped to RGB in [0, 31.875] and A in [0, 1]
+          // by fragment shader output clamping (flags.w). When resolved to UNORM with expBias <= -5
+          // (scale <= 1/32, e.g. BioShock's 20 HDR/bloom ping-pong resolves), every texel maps into
+          // [0, 0.996] so clamping is an exact no-op and direct glCopyImageSubData is bit-identical!
+          if (srcCt && (srcCt->format == 3u || srcCt->format == 12u) &&
+              clampModeI == 1u && expBias <= -5) {
+            clampMode = 0.0f;
+            clampModeI = 0u;
+          }
         }
 
         // Hardware direct texture copy fast path (GLES 3.2 core glCopyImageSubData):
@@ -2320,11 +2381,13 @@ bool Gles3Backend::ExecuteResolve(const uint32_t* regs) {
         if (diagFile_) {
           std::fprintf(static_cast<FILE*>(diagFile_),
                        "RESOLVE #%u fromD=%d src=%ux%u(fmt=0x%x) dst=0x%08x dstInfo=0x%08x "
-                       "exp=%d clamp=%u direct=%d clr=%d/%d draws=%u\n",
+                       "exp=%d clamp=%u direct=%d clr=%d/%d draws=%u "
+                       "tl=(%u,%u) br=(%u,%u) copy=(%d,%d)+%ux%u->(%d,%d) in %ux%u off=0x%x pitch=0x%x\n",
                        frameResolves_ + 1u, fromDepth ? 1 : 0, srcW, srcH,
                        static_cast<unsigned>(dstFmt), destBase, destInfo, expBias, clampModeI,
                        canDirectCopy ? 1 : 0, colorClear ? 1 : 0, depthClear ? 1 : 0,
-                       drawsBeforeResolve);
+                       drawsBeforeResolve, x0, y0, x1, y1, srcX0, srcY0, hostW, hostH, dstX, dstY,
+                       dst->width, dst->height, regs[0x2316u], destPitchReg);
         }
 
         // If this exact (srcTex, srcX0, srcY0, hostW, hostH) was ALREADY copied into dst->tex
