@@ -1554,22 +1554,28 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
         targetW, targetH,
         static_cast<unsigned long long>(vs->hash),
         static_cast<unsigned long long>(psH ? ps->hash : 0ull));
-    if (psH && ps &&
-        (ps->hash == 0xcce4f2df44403080ULL || ps->hash == 0x34638f4154c86120ULL ||
-         ps->hash == 0x7d3985beb6fb79aeULL || ps->hash == 0x4b814381f6612e03ULL ||
-         ps->hash == 0xe590a2bd9dcc402cULL)) {
-      char spath[256];
-      std::snprintf(spath, sizeof(spath),
-                    "/sdcard/Android/data/com.bioshock1.recomp/files/bs1_ps_%016llx.glsl",
-                    static_cast<unsigned long long>(ps->hash));
-      if (FILE* sf = std::fopen(spath, "wb")) {
-        std::fwrite(ps->glslSource.data(), 1, ps->glslSource.size(), sf);
-        std::fclose(sf);
+    bool dumpShaderGlsl = false;
+    if (psH && ps) {
+      for (const XenosGlsl::TextureFetch& fetch : ps->textureFetches) {
+        if (fetch.slot >= 32u) continue;
+        const uint32_t w1 = regs[kRegFetchConstants + fetch.slot * 6u + 1];
+        if ((w1 & 0x3Fu) == 29u) {
+          dumpShaderGlsl = true;
+          break;
+        }
       }
-      if (vs->hash == 0x9369a512ee2b0b26ULL) {
+      if (dumpShaderGlsl || frameResolves_ == 8u || frameResolves_ == 9u) {
+        char spath[256];
         std::snprintf(spath, sizeof(spath),
-                      "/sdcard/Android/data/com.bioshock1.recomp/files/bs1_vs_%016llx.glsl",
-                      static_cast<unsigned long long>(vs->hash));
+                      "/sdcard/Android/data/com.bioshock1.recomp/files/bs1_ps_d%u_%016llx.glsl",
+                      diagDrawIdx_, static_cast<unsigned long long>(ps->hash));
+        if (FILE* sf = std::fopen(spath, "wb")) {
+          std::fwrite(ps->glslSource.data(), 1, ps->glslSource.size(), sf);
+          std::fclose(sf);
+        }
+        std::snprintf(spath, sizeof(spath),
+                      "/sdcard/Android/data/com.bioshock1.recomp/files/bs1_vs_d%u_%016llx.glsl",
+                      diagDrawIdx_, static_cast<unsigned long long>(vs->hash));
         if (FILE* sf = std::fopen(spath, "wb")) {
           std::fwrite(vs->glslSource.data(), 1, vs->glslSource.size(), sf);
           std::fclose(sf);
@@ -1599,9 +1605,10 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
             drawConst_.texBias[fetch.slot][2], drawConst_.texBias[fetch.slot][3],
             drawConst_.texFlags[fetch.slot >> 2u][fetch.slot & 3u]);
       }
-      // Dump first 6 mapped PS float constants for blended / post-process / depth-sampling passes
-      if (blendControls[0] != 0x00010001u || rectangles) {
-        const size_t n = ps->constantMap.empty() ? 8u : std::min<size_t>(ps->constantMap.size(), 8u);
+      // Dump mapped PS float constants for blended / post-process / water passes
+      if (blendControls[0] != 0x00010001u || rectangles || dumpShaderGlsl) {
+        const size_t lim = dumpShaderGlsl ? 32u : 8u;
+        const size_t n = ps->constantMap.empty() ? lim : std::min<size_t>(ps->constantMap.size(), lim);
         for (size_t ci = 0; ci < n; ++ci) {
           const uint32_t regIdx = ps->constantMap.empty() ? static_cast<uint32_t>(ci) : ps->constantMap[ci];
           const float* fv = reinterpret_cast<const float*>(&regs[kRegPixelConstants + regIdx * 4u]);
@@ -2467,10 +2474,15 @@ bool Gles3Backend::ExecuteResolve(const uint32_t* regs) {
             glReadPixels(0, 0, static_cast<GLsizei>(rw), static_cast<GLsizei>(rh),
                          GL_RGBA, GL_FLOAT, pix.data());
             const float sc = (expBias == 0) ? 1.0f : std::ldexp(1.0f, expBias);
-            float mn = 1e30f, mx = -1e30f;
+            float mn = 1e30f, mx = -1e30f, mnA = 1e30f, mxA = -1e30f;
             uint32_t nNeg = 0, nNan = 0, nInf = 0;
             std::vector<uint8_t> rgb(static_cast<size_t>(rw) * rh * 3u);
             for (size_t i = 0; i < static_cast<size_t>(rw) * rh; ++i) {
+              float av = pix[i * 4u + 3u];
+              if (!std::isnan(av) && !std::isinf(av)) {
+                if (av < mnA) mnA = av;
+                if (av > mxA) mxA = av;
+              }
               for (int c = 0; c < 3; ++c) {
                 float v = pix[i * 4u + c];
                 if (std::isnan(v)) { ++nNan; v = 0.0f; }
@@ -2488,9 +2500,9 @@ bool Gles3Backend::ExecuteResolve(const uint32_t* regs) {
               }
             }
             std::fprintf(static_cast<FILE*>(diagFile_),
-                         "  RES-PIX #%u dst=%ux%u(host=%ux%u g=%ux%u) sc=%.4f min=%.3f max=%.3f neg=%u nan=%u inf=%u\n",
+                         "  RES-PIX #%u dst=%ux%u(host=%ux%u g=%ux%u) sc=%.4f min=%.3f max=%.3f minA=%.3f maxA=%.3f neg=%u nan=%u inf=%u\n",
                          frameResolves_, rw, rh, hostW, hostH, dst->guestWidth, dst->guestHeight,
-                         sc, mn, mx, nNeg, nNan, nInf);
+                         sc, mn, mx, mnA, mxA, nNeg, nNan, nInf);
             char ppath[256];
             std::snprintf(ppath, sizeof(ppath),
                           "/sdcard/Android/data/com.bioshock1.recomp/files/bs1_res_%02u.ppm",
