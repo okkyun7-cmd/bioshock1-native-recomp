@@ -220,8 +220,14 @@ struct Translator {
     return text;
   }
 
-  std::string Destination(uint32_t reg, bool exported) {
-    if (!exported) return Format("r[%u]", reg & 0x1Fu);
+  std::string Destination(uint32_t reg, bool exported, bool relative = false) {
+    if (!exported) {
+      if (relative) {
+        usesAL = true;
+        return Format("r[(%d + aL) & 31]", static_cast<int>(reg & 0x1Fu));
+      }
+      return Format("r[%u]", reg & 0x1Fu);
+    }
     exportsUsed.insert(reg);
     if (pixel) {
       if (reg < 4) return Format("oC%u", reg);
@@ -241,14 +247,27 @@ struct Translator {
 
   void Alu(uint32_t d0, uint32_t d1, uint32_t d2, bool psNeededAfter) {
     const uint32_t vectorDest = d0 & 0x3Fu;
+    const bool vectorDestRel = ((d0 >> 6) & 1u) != 0;
     const bool absoluteConstants = ((d0 >> 7) & 1u) != 0;
     const uint32_t scalarDest = (d0 >> 8) & 0x3Fu;
+    const bool scalarDestRel = ((d0 >> 14) & 1u) != 0;
     const bool exported = ((d0 >> 15) & 1u) != 0;
-    const uint32_t vectorMask = (d0 >> 16) & 0xFu;
-    const uint32_t scalarMask = (d0 >> 20) & 0xFu;
+    const uint32_t rawVectorMask = (d0 >> 16) & 0xFu;
+    const uint32_t rawScalarMask = (d0 >> 20) & 0xFu;
     const bool vectorClamp = ((d0 >> 24) & 1u) != 0;
     const bool scalarClamp = ((d0 >> 25) & 1u) != 0;
     const uint32_t scalarOpcode = (d0 >> 26) & 0x3Fu;
+
+    // Xenos ALU export write-mask encoding (export_data == 1):
+    //   v=1, s=0 -> vector op result
+    //   v=0, s=1 -> scalar op result
+    //   v=1, s=1 -> constant 1.0
+    //   v=0, s=0 -> constant 0.0 when scalarDestRel (bit 14) is set, else unchanged
+    const uint32_t vectorMask = exported ? (rawVectorMask & ~rawScalarMask) : rawVectorMask;
+    const uint32_t scalarMask = exported ? (rawScalarMask & ~rawVectorMask) : rawScalarMask;
+    const uint32_t const1Mask = exported ? (rawVectorMask & rawScalarMask) : 0u;
+    const uint32_t const0Mask =
+        (exported && scalarDestRel) ? (0xFu & ~(rawVectorMask | rawScalarMask)) : 0u;
 
     const uint32_t swizzle3 = d1 & 0xFFu;
     const uint32_t swizzle2 = (d1 >> 8) & 0xFFu;
@@ -285,7 +304,7 @@ struct Translator {
     const bool needScalar =
         (scalarMask != 0u) || scalarHasSideEffect ||
         (psNeededAfter && (scalarOpcode != 50u || scalarClamp));
-    if (!needVec && !needScalar) return;
+    if (!needVec && !needScalar && const0Mask == 0u && const1Mask == 0u) return;
 
     curAluInterpReads = 0;
     const bool vectorTakesThree =
@@ -395,8 +414,8 @@ struct Translator {
     std::string vectorDestination;
     if (vectorMask != 0) {
       if (vectorClamp) vector = "clamp(" + vector + ", vec4(0.0), vec4(1.0))";
-      vectorDestination = Destination(vectorDest, exported);
-      if (pixel && !exported) {
+      vectorDestination = Destination(vectorDest, exported, !exported && vectorDestRel);
+      if (pixel && !exported && !vectorDestRel) {
         Line(Format("BS1_P_%u vec4 vectorValue = (%s);", vectorDest & 0x1Fu, vector.c_str()));
       } else {
         Line(Format("vec4 vectorValue = (%s);", vector.c_str()));
@@ -524,7 +543,7 @@ struct Translator {
     if (vectorMask != 0) {
       const std::string m = Mask(vectorMask);
       Line(Format("%s.%s = vectorValue.%s;", vectorDestination.c_str(), m.c_str(), m.c_str()));
-      if (pixel && !exported) {
+      if (pixel && !exported && !vectorDestRel) {
         const uint32_t d = vectorDest & 0x1Fu;
         if (curAluInterpReads) interpFeeders[d] |= curAluInterpReads;
         if (controlDepth == 0 && !isPredicated) uncondWritten[d] |= static_cast<uint8_t>(vectorMask);
@@ -533,15 +552,27 @@ struct Translator {
     if (scalarMask != 0) {
       usesPs = true;
       const uint32_t sDestReg = exported ? vectorDest : scalarDest;
-      const std::string destination = Destination(sDestReg, exported);
+      const std::string destination = Destination(sDestReg, exported, !exported && scalarDestRel);
       const std::string m = Mask(scalarMask);
       Line(Format("%s.%s = %s;", destination.c_str(), m.c_str(),
                   BroadcastScalar("ps", m.size()).c_str()));
-      if (pixel && !exported) {
+      if (pixel && !exported && !scalarDestRel) {
         const uint32_t d = sDestReg & 0x1Fu;
         if (curAluInterpReads) interpFeeders[d] |= curAluInterpReads;
         if (controlDepth == 0 && !isPredicated) uncondWritten[d] |= static_cast<uint8_t>(scalarMask);
       }
+    }
+    if (const0Mask != 0u) {
+      const std::string destination = Destination(vectorDest, true);
+      const std::string m = Mask(const0Mask);
+      Line(Format("%s.%s = %s;", destination.c_str(), m.c_str(),
+                  BroadcastScalar("0.0", m.size()).c_str()));
+    }
+    if (const1Mask != 0u) {
+      const std::string destination = Destination(vectorDest, true);
+      const std::string m = Mask(const1Mask);
+      Line(Format("%s.%s = %s;", destination.c_str(), m.c_str(),
+                  BroadcastScalar("1.0", m.size()).c_str()));
     }
 
     if (isPredicated) {
@@ -1530,7 +1561,7 @@ void SetVertexTextureBuffers(bool enabled) { g_vertexTextureBuffers = enabled; }
 bool VertexTextureBuffers() { return g_vertexTextureBuffers; }
 
 uint64_t Version() {
-  static const char* const tag = "bs1-xenos-glsl-es320-v15-7e3clamp";
+  static const char* const tag = "bs1-xenos-glsl-es320-v16-exportconst";
   uint64_t hash = 14695981039346656037ULL;
   for (const char* p = tag; *p; ++p) {
     hash ^= static_cast<unsigned char>(*p);
