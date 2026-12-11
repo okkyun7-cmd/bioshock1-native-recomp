@@ -43,23 +43,34 @@ if "kAndroid" not in nw_txt:
     nw.write_text(nw_txt, encoding="utf-8", newline="\n")
     print("Added kAndroid to native_window.h")
 
+# Provide stub include/rex/main_android.h (not tracked in upstream git diff)
+main_android_h = sdk_dir / "include/rex/main_android.h"
+if not main_android_h.exists():
+    main_android_h.write_text("#pragma once\n#include <rex/platform.h>\n", encoding="utf-8", newline="\n")
+    print("Created stub include/rex/main_android.h")
+
 # Provide link-stub src/base/fiber_android.cpp (librexbase.so is NOT shipped; APK keeps its original librexbase.so)
 fiber_cpp = sdk_dir / "src/base/fiber_android.cpp"
 if not fiber_cpp.exists():
+    fiber_inc = "#include <rex/platform/fiber.h>"
+    for f in (sdk_dir / "include").rglob("*fiber*.h"):
+        rel = f.relative_to(sdk_dir / "include").as_posix()
+        fiber_inc = f"#include <{rel}>"
+        break
     fiber_cpp.write_text(
-        """#include <rex/platform/fiber.h>
-namespace rex::platform {
-Fiber* Fiber::ConvertCurrentThread() { return nullptr; }
-Fiber* Fiber::Create(size_t, void (*)(void*), void*) { return nullptr; }
-void Fiber::Destroy() {}
-void Fiber::SwitchTo(Fiber*) {}
-Fiber* Fiber::GetCurrent() { return nullptr; }
-}  // namespace rex::platform
+        f"""{fiber_inc}
+namespace rex::platform {{
+Fiber* Fiber::ConvertCurrentThread() {{ return nullptr; }}
+Fiber* Fiber::Create(size_t, void (*)(void*), void*) {{ return nullptr; }}
+void Fiber::Destroy() {{}}
+void Fiber::SwitchTo(Fiber*) {{}}
+Fiber* Fiber::GetCurrent() {{ return nullptr; }}
+}}  // namespace rex::platform
 """,
         encoding="utf-8",
         newline="\n",
     )
-    print("Created stub src/base/fiber_android.cpp for link-time rexbase resolution")
+    print(f"Created stub src/base/fiber_android.cpp using {fiber_inc}")
 
 # Extend XAudio2 deadlock recovery in xboxkrnl_threading.cpp to handle BOTH:
 #   World  (545407D8): trigger=0x82b2cd90, reply=0x82b2cd80, stop=0x82b2cd5c
