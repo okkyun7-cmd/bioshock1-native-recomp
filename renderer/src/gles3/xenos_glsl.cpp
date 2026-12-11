@@ -1100,13 +1100,16 @@ struct Translator {
           break;
         }
         case 7: {
-          const uint32_t loopEnd = static_cast<uint32_t>(instruction) & 0x1FFFu;
+          // Xenos CF_LOOP_START.address points to the instruction AFTER CF_LOOP_END,
+          // and CF_LOOP_END.address points to the first instruction of the loop body (i + 1).
+          const uint32_t afterLoop = static_cast<uint32_t>(instruction) & 0x1FFFu;
           const bool repeat = ((instruction >> 13) & 1u) != 0;
           const uint32_t loopId = static_cast<uint32_t>(instruction >> 16) & 0x1Fu;
-          if (loopEnd <= i || loopEnd >= end) return false;
+          if (afterLoop <= i + 1u || afterLoop > end) return false;
+          const uint32_t loopEnd = afterLoop - 1u;
           const uint64_t last = flow[loopEnd];
           if ((static_cast<uint32_t>(last >> 44) & 0xFu) != 8u ||
-              (static_cast<uint32_t>(last) & 0x1FFFu) != i) {
+              (static_cast<uint32_t>(last) & 0x1FFFu) != (i + 1u)) {
             return false;
           }
           for (uint32_t j = i + 1; j < loopEnd; ++j) {
@@ -1114,29 +1117,33 @@ struct Translator {
             if (inside == 2 || inside == 4 || inside == 6 || inside == 14) return false;
           }
           usesAL = true;
-          const bool predicated = ((last >> 13) & 1u) != 0;
+          const bool predicated = ((last >> 21) & 1u) != 0;
           if (predicated) usesP0 = true;
           const bool condition = ((last >> 42) & 1u) != 0;
           Line(Format("{ uint loopConstant%u = loops[%u][%u]; uint loopCount%u = loopConstant%u & 0xFFu;",
                       i, loopId / 4u, loopId & 3u, i, i));
           Line(Format("  int loopStep%u = int((loopConstant%u >> 16u) & 0xFFu); if (loopStep%u >= 128) loopStep%u -= 256;",
                       i, i, i, i));
-          Line(Format("  int savedAL%u = aL; aL = int((loopConstant%u >> 8u) & 0xFFu);", i, i));
-          Line(Format("  if (loopCount%u != 0u || %s) {", i, repeat ? "true" : "false"));
-          Line(Format("  for (uint loopIndex%u = 0u; loopIndex%u < 1024u; loopIndex%u++) {",
-                      i, i, i));
+          if (repeat) {
+            Line(Format("  int savedAL%u = aL;", i));
+          } else {
+            Line(Format("  int savedAL%u = aL; aL = int((loopConstant%u >> 8u) & 0xFFu);", i, i));
+          }
+          Line(Format("  if (loopCount%u != 0u) {", i));
+          Line(Format("  for (uint loopIndex%u = 0u; loopIndex%u < loopCount%u; loopIndex%u++) {",
+                      i, i, i, i));
           indent += 2;
           ++controlDepth;
           if (!EmitStructured(flow, i + 1, loopEnd, inLoop)) return false;
-          Line(Format("aL += loopStep%u; if (loopIndex%u >= loopCount%u) break;", i, i, i));
+          Line(Format("aL += loopStep%u;", i));
           if (predicated) {
-            Line(Format("if (p0 == %s) break;", condition ? "false" : "true"));
+            Line(Format("if (p0 == %s) break;", condition ? "true" : "false"));
           }
           --controlDepth;
           indent -= 2;
           Line("  } }");
           Line(Format("  aL = savedAL%u; }", i));
-          i = loopEnd + 1;
+          i = afterLoop;
           break;
         }
         default:
@@ -1162,11 +1169,12 @@ struct Translator {
         const uint32_t target = static_cast<uint32_t>(ins) & 0x1FFFu;
         if (target <= i) return false;
       } else if (op == 7u) {
-        const uint32_t loopEnd = static_cast<uint32_t>(ins) & 0x1FFFu;
-        if (loopEnd <= i || loopEnd >= n) return false;
+        const uint32_t afterLoop = static_cast<uint32_t>(ins) & 0x1FFFu;
+        if (afterLoop <= i + 1u || afterLoop > n) return false;
+        const uint32_t loopEnd = afterLoop - 1u;
         const uint64_t endIns = flow[loopEnd];
         if (((static_cast<uint32_t>(endIns >> 44) & 0xFu) != 8u) ||
-            ((static_cast<uint32_t>(endIns) & 0x1FFFu) != i)) {
+            ((static_cast<uint32_t>(endIns) & 0x1FFFu) != (i + 1u))) {
           return false;
         }
         if (matchedLoopEnd[loopEnd]) return false;
@@ -1207,11 +1215,12 @@ struct Translator {
       }
       if (opcode == 7u) {
         usesAL = true;
-        const uint32_t loopEnd = static_cast<uint32_t>(instruction) & 0x1FFFu;
+        const uint32_t afterLoop = static_cast<uint32_t>(instruction) & 0x1FFFu;
+        const uint32_t loopEnd = afterLoop - 1u;
         const bool repeat = ((instruction >> 13) & 1u) != 0;
         const uint32_t loopId = static_cast<uint32_t>(instruction >> 16) & 0x1Fu;
         const uint64_t last = flow[loopEnd];
-        const bool predicated = ((last >> 13) & 1u) != 0;
+        const bool predicated = ((last >> 21) & 1u) != 0;
         if (predicated) usesP0 = true;
         const bool condition = ((last >> 42) & 1u) != 0;
         Line(Format("if (programCounter <= %d) {", static_cast<int>(i)));
@@ -1220,10 +1229,14 @@ struct Translator {
                     i, loopId / 4u, loopId & 3u, i, i));
         Line(Format("int loopStep%u = int((loopConstant%u >> 16u) & 0xFFu); if (loopStep%u >= 128) loopStep%u -= 256;",
                     i, i, i, i));
-        Line(Format("int savedAL%u = aL; aL = int((loopConstant%u >> 8u) & 0xFFu);", i, i));
-        Line(Format("if (loopCount%u != 0u || %s) {", i, repeat ? "true" : "false"));
+        if (repeat) {
+          Line(Format("int savedAL%u = aL;", i));
+        } else {
+          Line(Format("int savedAL%u = aL; aL = int((loopConstant%u >> 8u) & 0xFFu);", i, i));
+        }
+        Line(Format("if (loopCount%u != 0u) {", i));
         ++indent;
-        Line(Format("for (uint loopIndex%u = 0u; loopIndex%u < 1024u; loopIndex%u++) {", i, i, i));
+        Line(Format("for (uint loopIndex%u = 0u; loopIndex%u < loopCount%u; loopIndex%u++) {", i, i, i, i));
         ++indent;
         Line(Format("programCounter = %d;", static_cast<int>(i + 1)));
         if (!EmitForwardLinearRange(flow, i + 1, loopEnd, endCase)) {
@@ -1232,9 +1245,8 @@ struct Translator {
         }
         Line(Format("if (programCounter > %d) break;", static_cast<int>(loopEnd)));
         if (predicated) {
-          Line(Format("if (p0 == %s) break;", condition ? "false" : "true"));
+          Line(Format("if (p0 == %s) break;", condition ? "true" : "false"));
         }
-        Line(Format("if (loopIndex%u >= loopCount%u) break;", i, i));
         Line(Format("aL += loopStep%u;", i));
         --indent;
         Line("}");
@@ -1242,10 +1254,10 @@ struct Translator {
         Line("}");
         Line(Format("aL = savedAL%u;", i));
         Line(Format("if (programCounter <= %d) programCounter = %d;",
-                    static_cast<int>(loopEnd), static_cast<int>(loopEnd + 1)));
+                    static_cast<int>(loopEnd), static_cast<int>(afterLoop)));
         --indent;
         Line("}");
-        i = loopEnd + 1;
+        i = afterLoop;
         continue;
       }
 
@@ -1487,30 +1499,32 @@ struct Translator {
           break;
         }
         case 7: {
-          const uint32_t loopEnd = static_cast<uint32_t>(instruction) & 0x1FFFu;
+          const uint32_t afterLoop = static_cast<uint32_t>(instruction) & 0x1FFFu;
           const bool repeat = ((instruction >> 13) & 1u) != 0;
           const uint32_t loopId = static_cast<uint32_t>(instruction >> 16) & 0x1Fu;
           Line(Format("uint loopConstant = loops[%u][%u];", loopId / 4u, loopId & 3u));
           Line("uint count = loopConstant & 0xFFu;");
-          Line(Format("if (count == 0u && !%s) { programCounter = %d; break; }",
-                      repeat ? "true" : "false", static_cast<int>(loopEnd + 1)));
+          Line(Format("if (count == 0u) { programCounter = %d; break; }",
+                      static_cast<int>(afterLoop)));
           Line("if (depth < 4u) { loopCount[depth] = count; loopAddress[depth] = aL; depth++; }");
-          Line("aL = int((loopConstant >> 8u) & 0xFFu);");
+          if (!repeat) {
+            Line("aL = int((loopConstant >> 8u) & 0xFFu);");
+          }
           break;
         }
         case 8: {
-          const uint32_t loopStart = static_cast<uint32_t>(instruction) & 0x1FFFu;
+          const uint32_t bodyStart = static_cast<uint32_t>(instruction) & 0x1FFFu;
           const uint32_t loopId = static_cast<uint32_t>(instruction >> 16) & 0x1Fu;
-          const bool predicated = ((instruction >> 13) & 1u) != 0;
+          const bool predicated = ((instruction >> 21) & 1u) != 0;
           const bool condition = ((instruction >> 42) & 1u) != 0;
           Line(Format("uint loopConstant = loops[%u][%u];", loopId / 4u, loopId & 3u));
           Line("int stepValue = int((loopConstant >> 16u) & 0xFFu);");
           Line("if (stepValue >= 128) stepValue -= 256;");
           Line("bool exitLoop = false;");
-          if (predicated) Line(Format("if (p0 == %s) exitLoop = true;", condition ? "false" : "true"));
+          if (predicated) Line(Format("if (p0 == %s) exitLoop = true;", condition ? "true" : "false"));
           Line(Format(
-              "if (!exitLoop && depth > 0u && loopCount[depth - 1u] > 0u) { loopCount[depth - 1u]--; aL += stepValue; programCounter = %d; break; }",
-              static_cast<int>(loopStart + 1)));
+              "if (!exitLoop && depth > 0u && loopCount[depth - 1u] > 1u) { loopCount[depth - 1u]--; aL += stepValue; programCounter = %d; break; }",
+              static_cast<int>(bodyStart)));
           Line("if (depth > 0u) { depth--; aL = loopAddress[depth]; }");
           break;
         }
@@ -1561,7 +1575,7 @@ void SetVertexTextureBuffers(bool enabled) { g_vertexTextureBuffers = enabled; }
 bool VertexTextureBuffers() { return g_vertexTextureBuffers; }
 
 uint64_t Version() {
-  static const char* const tag = "bs1-xenos-glsl-es320-v16-exportconst";
+  static const char* const tag = "bs1-xenos-glsl-es320-v17-loop-export";
   uint64_t hash = 14695981039346656037ULL;
   for (const char* p = tag; *p; ++p) {
     hash ^= static_cast<unsigned char>(*p);

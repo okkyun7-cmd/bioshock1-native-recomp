@@ -1634,9 +1634,11 @@ void Gles3Resources::UploadTextureData(GuestTexture& tex, const uint32_t words[6
     const uint32_t lh = (fmt.compressed && !fmt.dxtMode) ? ((h + 3u) & ~3u) : h;
     const size_t mOff = static_cast<size_t>(mipAddr) + mipOffsets[level];
     if (mOff + mipBytes[level] <= totalMem) {
+      uint32_t mx0 = 0, my0 = 0;
+      PackedBaseOffset(packedMips, w, h, mx0, my0);
       const size_t bytes =
           LinearizeLevel(physBase + mOff, mipBytes[level], fmt, endian, w, h,
-                         mipPitchTexels[level], tiled, 0, 0, texScratch_);
+                         mipPitchTexels[level], tiled, mx0, my0, texScratch_);
       if (fmt.compressed && !fmt.dxtMode) {
         glCompressedTexSubImage2D(GL_TEXTURE_2D, static_cast<GLint>(level), 0, 0,
                                   static_cast<GLsizei>(lw), static_cast<GLsizei>(lh),
