@@ -54,6 +54,9 @@ jobs:
           STRIP="$TC/llvm-strip"
           READELF="$TC/llvm-readelf"
 
+          mkdir -p /tmp/vma
+          touch /tmp/vma/vk_mem_alloc.h
+
           cmake -S /tmp/rexglue-sdk -B /tmp/rex-build -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a \
@@ -64,8 +67,9 @@ jobs:
             -DREXGLUE_ENABLE_TRACY=OFF \
             -DREXGLUE_BUILD_TESTS=OFF \
             -DREXGLUE_BUILD_TOOLS=OFF \
-            -DCMAKE_C_FLAGS="-march=armv8.2-a+fp16+dotprod+crc" \
-            -DCMAKE_CXX_FLAGS="-march=armv8.2-a+fp16+dotprod+crc"
+            -DREXGLUE_VMA_INCLUDE_DIR=/tmp/vma \
+            -DCMAKE_C_FLAGS="-march=armv8.2-a+fp16+dotprod+crc -DREX_HOST_ALLOC_SANITIZED=1" \
+            -DCMAKE_CXX_FLAGS="-march=armv8.2-a+fp16+dotprod+crc -DREX_HOST_ALLOC_SANITIZED=1"
 
           cmake --build /tmp/rex-build --target rexkernel rexapu rexapu-sdl3 -j"$(nproc)"
 
