@@ -15,15 +15,6 @@
 
 namespace {
 std::atomic<uint64_t> g_android_custom_present_count{0};
-FILE* g_refractDiagFp = nullptr;
-uint32_t g_refractDiagFrames = 0;
-uint32_t g_refractFrameDrawIdx = 0;
-uint32_t g_refractCaught = 0;
-uint64_t g_refractCurFrame = 0;
-uint64_t g_refractDumpedShaders[64] = {};
-uint32_t g_refractDumpedCount = 0;
-bool g_refractHasBaseline = false;
-float g_refractBasePx[3][4] = {};
 }
 
 extern "C" __attribute__((visibility("default"))) uint64_t rex_android_get_custom_present_count() {
@@ -524,35 +515,6 @@ bool Gles3Backend::BeginFrame(uint64_t frame) {
   if (diagFile_) {
     std::fclose(static_cast<FILE*>(diagFile_));
     diagFile_ = nullptr;
-  }
-  g_refractFrameDrawIdx = 0;
-  g_refractCurFrame = frame;
-  if (g_refractDiagFrames > 0) {
-    --g_refractDiagFrames;
-    if (g_refractDiagFrames == 0 && g_refractDiagFp) {
-      std::fprintf(g_refractDiagFp, "=== REFRACT-DIAG DONE caught=%u ===\n", g_refractCaught);
-      std::fclose(g_refractDiagFp);
-      g_refractDiagFp = nullptr;
-      GLESLOG("BS1-REFRACT-DIAG complete (caught=%u)", g_refractCaught);
-    }
-  } else if ((frame % 15u) == 0u) {
-    static constexpr const char* kRefractTrig =
-        "/sdcard/Android/data/com.bioshock1.recomp/files/bs1_refract.trig";
-    static constexpr const char* kRefractOut =
-        "/sdcard/Android/data/com.bioshock1.recomp/files/bs1_refract.txt";
-    if (access(kRefractTrig, F_OK) == 0) {
-      unlink(kRefractTrig);
-      g_refractDiagFp = std::fopen(kRefractOut, "w");
-      if (g_refractDiagFp) {
-        g_refractDiagFrames = 240;
-        g_refractCaught = 0;
-        g_refractDumpedCount = 0;
-        g_refractHasBaseline = false;
-        std::fprintf(g_refractDiagFp, "=== BS1-REFRACT-DIAG start frame=%llu ===\n",
-                     static_cast<unsigned long long>(frame));
-        std::fflush(g_refractDiagFp);
-      }
-    }
   }
   if ((frame % 30u) == 0u) {
     static constexpr const char* kTrigPath = "/sdcard/Android/data/com.bioshock1.recomp/files/bs1_dump.trig";
@@ -1859,85 +1821,6 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
   const double dbTProg = sampleBreak ? sampleNowMs() : 0.0;
   if (sampleBreak) drawBreak_.progMs += (dbTProg - dbT4) * 32.0;
 
-  if (g_refractDiagFp && !depthOnly && psH != 0) {
-    ++g_refractFrameDrawIdx;
-  }
-  bool refractProbeThis = false;
-  float refractBefore[3][4] = {};
-  float refractTexPx[2][4] = {};
-  if (g_refractDiagFp && !depthOnly && psH != 0 && ps->hash == 0x026b136962fd4951ULL) {
-    refractProbeThis = true;
-    static const int kProbeY[3] = {66, 98, 165};
-    for (int p = 0; p < 3; ++p) {
-      glReadPixels(609, kProbeY[p], 1, 1, GL_RGBA, GL_FLOAT, refractBefore[p]);
-    }
-    if (boundTex_[4]) {
-      glBindFramebuffer(GL_READ_FRAMEBUFFER, resolveFbo_);
-      glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, boundTex_[4], 0);
-      glReadPixels(609, 66, 1, 1, GL_RGBA, GL_FLOAT, refractTexPx[0]);
-      glReadPixels(609, 98, 1, 1, GL_RGBA, GL_FLOAT, refractTexPx[1]);
-      glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
-      glBindFramebuffer(GL_READ_FRAMEBUFFER, drawFbo_);
-    }
-  }
-
-  auto finishRefractProbe = [&]() {
-    if (!refractProbeThis || !g_refractDiagFp) return;
-    static const int kProbeY[3] = {66, 98, 165};
-    float after[3][4] = {};
-    for (int p = 0; p < 3; ++p) {
-      glReadPixels(609, kProbeY[p], 1, 1, GL_RGBA, GL_FLOAT, after[p]);
-    }
-    const bool broken = (after[0][0] < 10.0f && refractBefore[0][0] > 10.0f) ||
-                        (after[1][0] > 1.0f && refractBefore[1][0] < 0.5f);
-    if (g_refractDiagFrames == 239u || broken) {
-      std::fprintf(
-          g_refractDiagFp,
-          "WF f=%llu %s d=%u idx=%u idxBase=0x%08x baseV=%d vsD=%d psD=%d dD=%d uboH=%d off=%zu "
-          "tex4=%u smp4=%u | T4_0=(%.2f,%.2f,%.2f) T4_1=(%.2f,%.2f,%.2f) | "
-          "B0=(%.2f,%.2f,%.2f)->A0=(%.2f,%.2f,%.2f) B1=(%.2f,%.2f,%.2f)->A1=(%.2f,%.2f,%.2f)\n",
-          static_cast<unsigned long long>(g_refractCurFrame), broken ? "BROKEN" : "NORMAL",
-          g_refractFrameDrawIdx, indexCount, indexBase, static_cast<int>(regs[kRegIndexOffset]),
-          vsDirty ? 1 : 0, psDirty ? 1 : 0, drawDirty ? 1 : 0, uboHalf_, uboRingOffset_,
-          boundTex_[4], boundSampler_[4],
-          refractTexPx[0][0], refractTexPx[0][1], refractTexPx[0][2],
-          refractTexPx[1][0], refractTexPx[1][1], refractTexPx[1][2],
-          refractBefore[0][0], refractBefore[0][1], refractBefore[0][2],
-          after[0][0], after[0][1], after[0][2],
-          refractBefore[1][0], refractBefore[1][1], refractBefore[1][2],
-          after[1][0], after[1][1], after[1][2]);
-      std::fprintf(g_refractDiagFp, "  BTEX=(%u,%u,%u,%u,%u,%u) BSMP=(%u,%u,%u,%u,%u,%u)\n",
-                   boundTex_[0], boundTex_[1], boundTex_[2], boundTex_[3], boundTex_[4], boundTex_[5],
-                   boundSampler_[0], boundSampler_[1], boundSampler_[2], boundSampler_[3],
-                   boundSampler_[4], boundSampler_[5]);
-      std::fprintf(g_refractDiagFp, "  SSBO0=(%u,%zu,%zu) SSBO1=(%u,%zu,%zu) SSBO2=(%u,%zu,%zu) SSBO3=(%u,%zu,%zu)\n",
-                   boundSsbo_[0], boundSsboOff_[0], boundSsboSize_[0],
-                   boundSsbo_[1], boundSsboOff_[1], boundSsboSize_[1],
-                   boundSsbo_[2], boundSsboOff_[2], boundSsboSize_[2],
-                   boundSsbo_[3], boundSsboOff_[3], boundSsboSize_[3]);
-      for (size_t ci = 0; ci < vs->constantMap.size(); ++ci) {
-        const uint32_t ri = vs->constantMap[ci];
-        const float* fv = reinterpret_cast<const float*>(&regs[kRegVertexConstants + ri * 4u]);
-        std::fprintf(g_refractDiagFp, "  VC[%zu->%u]=(%.5g,%.5g,%.5g,%.5g)", ci, ri, fv[0], fv[1], fv[2], fv[3]);
-      }
-      std::fprintf(g_refractDiagFp, "\n");
-      for (size_t ci = 0; ci < ps->constantMap.size(); ++ci) {
-        const uint32_t ri = ps->constantMap[ci];
-        const float* fv = reinterpret_cast<const float*>(&regs[kRegPixelConstants + ri * 4u]);
-        std::fprintf(g_refractDiagFp, "  PC[%zu->%u]=(%.5g,%.5g,%.5g,%.5g)", ci, ri, fv[0], fv[1], fv[2], fv[3]);
-      }
-      std::fprintf(g_refractDiagFp, "\n");
-      std::fprintf(g_refractDiagFp, "  VP=(%.2f,%.2f,%.2f,%.2f) OFF=(%.2f,%.2f) TGT=(%.1f,%.1f) uv0=(%.4f,%.4f)\n",
-                   drawConst_.viewportScale[0], drawConst_.viewportScale[1],
-                   drawConst_.viewportOffset[0], drawConst_.viewportOffset[1],
-                   drawConst_.targetSize[0], drawConst_.targetSize[1],
-                   drawConst_.texUvScale[0][0], drawConst_.texUvScale[0][1],
-                   drawConst_.texScale[0][0], drawConst_.texBias[0][0]);
-      std::fflush(g_refractDiagFp);
-      if (broken) ++g_refractCaught;
-    }
-  };
-
   const int32_t baseVertex = static_cast<int32_t>(regs[kRegIndexOffset]);
   const bool dmaIndexed = (sourceSelect == 0u && indexBase != 0u);
   if (!dmaIndexed && !convertQuads && !convertFan && !convertLineLoop) {
@@ -1946,7 +1829,6 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
       lastPrimRestart_ = false;
     }
     glDrawArrays(glTopo, baseVertex, static_cast<GLsizei>(indexCount));
-    finishRefractProbe();
     if (sampleBreak) {
       const double tEnd = sampleNowMs();
       drawBreak_.glDrawMs += (tEnd - dbTProg) * 32.0;
@@ -1983,7 +1865,6 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
       } else {
         glDrawElements(glTopo, static_cast<GLsizei>(indexCount), idxType, nullptr);
       }
-      finishRefractProbe();
       if (sampleBreak) {
         const double tEnd = sampleNowMs();
         drawBreak_.glDrawMs += (tEnd - dbTEbo) * 32.0;
@@ -2111,7 +1992,6 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
   } else {
     glDrawElements(glTopo, static_cast<GLsizei>(drawCount), GL_UNSIGNED_INT, idxPtr);
   }
-  finishRefractProbe();
   if (sampleBreak) {
     const double tEnd = sampleNowMs();
     drawBreak_.glDrawMs += (tEnd - dbTFb) * 32.0;
@@ -2409,9 +2289,30 @@ bool Gles3Backend::ExecuteResolve(const uint32_t* regs) {
         // format, run ResolveCopyProgram so clamping happens BEFORE bilinear filtering & sampling.
         const int32_t srcX0 = static_cast<int32_t>(std::lround(hostX0));
         const int32_t srcY0 = static_cast<int32_t>(std::lround(hostY0));
+        // On Xenos, RB_COPY_DEST_BASE points to the texture origin (0, 0) while PA_SC_WINDOW_SCISSOR
+        // (x0, y0)..(x1, y1) selects the in-place sub-rectangle copied from EDRAM into dst->tex
+        // (e.g., BioShock's scissor-optimized refraction resolves for particles at the bottom of the
+        // screen updating only y=532..720 of the 1280x720 scene color texture). Copying into (0, 0)
+        // overwrote the top of the refraction texture with bottom-of-screen pixels!
+        const int32_t dstX = (srcX0 >= 0 && static_cast<uint32_t>(srcX0) + hostW <= dst->width)
+                                 ? srcX0
+                                 : 0;
+        const int32_t dstY = (srcY0 >= 0 && static_cast<uint32_t>(srcY0) + hostH <= dst->height)
+                                 ? srcY0
+                                 : 0;
         const bool boundsOk = srcX0 >= 0 && srcY0 >= 0 &&
             static_cast<uint32_t>(srcX0) + hostW <= srcW &&
-            static_cast<uint32_t>(srcY0) + hostH <= srcH;
+            static_cast<uint32_t>(srcY0) + hostH <= srcH &&
+            dstX >= 0 && dstY >= 0 &&
+            static_cast<uint32_t>(dstX) + hostW <= dst->width &&
+            static_cast<uint32_t>(dstY) + hostH <= dst->height;
+        if (dstX != 0 || dstY != 0) {
+          static std::atomic<uint32_t> s_subrectLogs{0};
+          if (s_subrectLogs.fetch_add(1, std::memory_order_relaxed) < 8u) {
+            GLESLOG("BS1-SUBRECT-RESOLVE: base=0x%08x src=(%d,%d)+%ux%u -> dst=(%d,%d) in %ux%u",
+                    destBase, srcX0, srcY0, hostW, hostH, dstX, dstY, dst->width, dst->height);
+          }
+        }
 
         const bool needShaderClamp =
             !fromDepth && clampModeI != 0u && (dstFmt == GL_RGBA16F || expBias != 0);
@@ -2514,7 +2415,7 @@ bool Gles3Backend::ExecuteResolve(const uint32_t* regs) {
             const double tBeforeCopy = nowMs();
             const double drawMs = tBeforeCopy - gpuProfLastStampMs_;
             glCopyImageSubData(srcTex, GL_TEXTURE_2D, 0, srcX0, srcY0, 0,
-                               dst->tex, GL_TEXTURE_2D, 0, 0, 0, 0,
+                               dst->tex, GL_TEXTURE_2D, 0, dstX, dstY, 0,
                                static_cast<GLsizei>(hostW), static_cast<GLsizei>(hostH), 1);
             glFinish();
             const double tAfterCopy = nowMs();
@@ -2545,7 +2446,7 @@ bool Gles3Backend::ExecuteResolve(const uint32_t* regs) {
             gpuProfPassMaxPsLen_ = 0;
           } else {
             glCopyImageSubData(srcTex, GL_TEXTURE_2D, 0, srcX0, srcY0, 0,
-                               dst->tex, GL_TEXTURE_2D, 0, 0, 0, 0,
+                               dst->tex, GL_TEXTURE_2D, 0, dstX, dstY, 0,
                                static_cast<GLsizei>(hostW), static_cast<GLsizei>(hostH), 1);
           }
           didAny = true;
@@ -2573,8 +2474,11 @@ bool Gles3Backend::ExecuteResolve(const uint32_t* regs) {
           glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
           const GLenum db = GL_COLOR_ATTACHMENT0;
           glDrawBuffers(1, &db);
-          // Discard previous dst->tex contents so Adreno skips loading old tiles from RAM into GMEM
-          glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &db);
+          // Discard previous dst->tex contents only on full-surface overwrites so sub-rect resolves
+          // preserve untouched regions of dst->tex.
+          if (dstX == 0 && dstY == 0 && hostW == dst->width && hostH == dst->height) {
+            glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &db);
+          }
 
           glDisable(GL_SCISSOR_TEST);
           glDisable(GL_DEPTH_TEST);
@@ -2582,7 +2486,7 @@ bool Gles3Backend::ExecuteResolve(const uint32_t* regs) {
           glDisable(GL_CULL_FACE);
           glDisablei(GL_BLEND, 0);
           glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-          glViewport(0, 0, static_cast<GLsizei>(hostW), static_cast<GLsizei>(hostH));
+          glViewport(dstX, dstY, static_cast<GLsizei>(hostW), static_cast<GLsizei>(hostH));
 
           PresentParamsCpu pp{};
           pp.uvRect[0] = hostX0 / static_cast<float>(srcW);
