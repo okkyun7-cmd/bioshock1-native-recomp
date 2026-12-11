@@ -16,6 +16,7 @@ jobs:
       - name: Clone rexglue-sdk v0.11.0 headers
         run: |
           git clone --depth 1 --branch v0.11.0 https://github.com/rexglue/rexglue-sdk.git /tmp/rexglue-sdk
+          git -C /tmp/rexglue-sdk apply --include='include/*' "$GITHUB_WORKSPACE/patches/rexglue-sdk-android-port.patch" || true
 
       - name: Locate or install Android NDK (r30 / r29 / r28)
         id: ndk
