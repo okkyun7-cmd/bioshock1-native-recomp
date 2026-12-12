@@ -502,13 +502,18 @@ bool Gles3Backend::BeginFrame(uint64_t frame) {
   gpuProfActive_ = false;
   resolveDumpActive_ = false;
   frameResolves_ = 0;
-  sampleDrawBreak_ = false;
+  sampleDrawBreak_ = ((frame & 31u) == 0u);
   lastResolveKey_ = ResolveKey{};
   drawsSinceResolve_ = 0;
   lastResolveDestBase_ = 0;
   lastColorResolveSrcTex_ = 0;
   sameDestResolveStreak_ = 0;
   only3DMeshDrawsSinceResolve_ = true;
+  refractChainVs_ = 0;
+  refractChainDstBase_ = 0;
+  refractChainSrcTex_ = 0;
+  refractChainDraws_ = 0;
+  refractChainValid_ = false;
   pendingResolve_.valid = false;
   SetShadingRate(0x96A6u);
   std::memset(boundVbTex_, 0, sizeof(boundVbTex_));
@@ -649,13 +654,19 @@ void Gles3Backend::ApplyBlendState(const uint32_t blendControl[4], uint32_t colo
 
 void Gles3Backend::ApplyDepthStencilState(uint32_t depthControl, uint32_t stencilRefMask,
                                           uint32_t stencilRefMaskBF, bool hasDepth,
-                                          bool polygonal, bool cullFront, bool cullBack) {
+                                          bool polygonal, bool cullFront, bool cullBack,
+                                          bool forceAll) {
   if (!hasDepth) {
-    glDisable(GL_DEPTH_TEST);
-    glDepthMask(GL_FALSE);
-    glDisable(GL_STENCIL_TEST);
+    if (forceAll || lastHasDepth_) {
+      glDisable(GL_DEPTH_TEST);
+      glDepthMask(GL_FALSE);
+      glDisable(GL_STENCIL_TEST);
+    }
     return;
   }
+
+  const bool prevHadDepth = !forceAll && lastHasDepth_;
+  const uint32_t diff = prevHadDepth ? (lastDepthCtrl_ ^ depthControl) : 0xFFFFFFFFu;
 
   const bool stencilEn = (depthControl & 1u) != 0;
   const bool depthTest = (depthControl & 2u) != 0;
@@ -663,86 +674,107 @@ void Gles3Backend::ApplyDepthStencilState(uint32_t depthControl, uint32_t stenci
   const uint32_t zFunc = (depthControl >> 4) & 7u;
   const bool backStencilEn = (depthControl & 0x80u) != 0;
 
-  if (depthTest) {
-    glEnable(GL_DEPTH_TEST);
-    glDepthFunc(GlCompare(zFunc));
-    glDepthMask(depthWrite ? GL_TRUE : GL_FALSE);
-  } else {
-    glDisable(GL_DEPTH_TEST);
-    glDepthMask(GL_FALSE);
+  if ((diff & 0x76u) != 0u) {
+    if (depthTest) {
+      if (!prevHadDepth || (lastDepthCtrl_ & 2u) == 0u) {
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(GlCompare(zFunc));
+        glDepthMask(depthWrite ? GL_TRUE : GL_FALSE);
+      } else {
+        if ((diff & 0x70u) != 0u) glDepthFunc(GlCompare(zFunc));
+        if ((diff & 4u) != 0u) glDepthMask(depthWrite ? GL_TRUE : GL_FALSE);
+      }
+    } else if (!prevHadDepth || (lastDepthCtrl_ & 2u) != 0u) {
+      glDisable(GL_DEPTH_TEST);
+      glDepthMask(GL_FALSE);
+    }
   }
 
-  if (stencilEn) {
-    glEnable(GL_STENCIL_TEST);
-    const bool useBf = polygonal && backStencilEn && cullFront && !cullBack;
-    const uint32_t fRefMask = useBf ? stencilRefMaskBF : stencilRefMask;
-    const uint32_t bRefMask = backStencilEn ? stencilRefMaskBF : stencilRefMask;
+  const bool stencilChanged =
+      !prevHadDepth || ((diff & 0xFFFFFF81u) != 0u) ||
+      (stencilEn && (lastStencilRef_ != stencilRefMask || lastStencilRefBF_ != stencilRefMaskBF ||
+                     lastDepthPoly_ != polygonal || lastCullFront_ != cullFront ||
+                     lastCullBack_ != cullBack));
+  if (stencilChanged) {
+    if (stencilEn) {
+      if (!prevHadDepth || (lastDepthCtrl_ & 1u) == 0u) glEnable(GL_STENCIL_TEST);
+      const bool useBf = polygonal && backStencilEn && cullFront && !cullBack;
+      const uint32_t fRefMask = useBf ? stencilRefMaskBF : stencilRefMask;
+      const uint32_t bRefMask = backStencilEn ? stencilRefMaskBF : stencilRefMask;
 
-    const GLint fRef = static_cast<GLint>(fRefMask & 0xFFu);
-    const GLuint fRead = (fRefMask >> 8) & 0xFFu;
-    const GLuint fWrite = (fRefMask >> 16) & 0xFFu;
-    glStencilFuncSeparate(GL_FRONT, GlCompare((depthControl >> 8) & 7u), fRef, fRead);
-    glStencilOpSeparate(GL_FRONT, GlStencilOp((depthControl >> 11) & 7u),
-                        GlStencilOp((depthControl >> 17) & 7u),
-                        GlStencilOp((depthControl >> 14) & 7u));
-    glStencilMaskSeparate(GL_FRONT, fWrite);
-
-    if (backStencilEn) {
-      const GLint bRef = static_cast<GLint>(bRefMask & 0xFFu);
-      const GLuint bRead = (bRefMask >> 8) & 0xFFu;
-      const GLuint bWrite = (bRefMask >> 16) & 0xFFu;
-      glStencilFuncSeparate(GL_BACK, GlCompare((depthControl >> 20) & 7u), bRef, bRead);
-      glStencilOpSeparate(GL_BACK, GlStencilOp((depthControl >> 23) & 7u),
-                          GlStencilOp((depthControl >> 29) & 7u),
-                          GlStencilOp((depthControl >> 26) & 7u));
-      glStencilMaskSeparate(GL_BACK, bWrite);
-    } else {
-      glStencilFuncSeparate(GL_BACK, GlCompare((depthControl >> 8) & 7u), fRef, fRead);
-      glStencilOpSeparate(GL_BACK, GlStencilOp((depthControl >> 11) & 7u),
+      const GLint fRef = static_cast<GLint>(fRefMask & 0xFFu);
+      const GLuint fRead = (fRefMask >> 8) & 0xFFu;
+      const GLuint fWrite = (fRefMask >> 16) & 0xFFu;
+      glStencilFuncSeparate(GL_FRONT, GlCompare((depthControl >> 8) & 7u), fRef, fRead);
+      glStencilOpSeparate(GL_FRONT, GlStencilOp((depthControl >> 11) & 7u),
                           GlStencilOp((depthControl >> 17) & 7u),
                           GlStencilOp((depthControl >> 14) & 7u));
-      glStencilMaskSeparate(GL_BACK, fWrite);
+      glStencilMaskSeparate(GL_FRONT, fWrite);
+
+      if (backStencilEn) {
+        const GLint bRef = static_cast<GLint>(bRefMask & 0xFFu);
+        const GLuint bRead = (bRefMask >> 8) & 0xFFu;
+        const GLuint bWrite = (bRefMask >> 16) & 0xFFu;
+        glStencilFuncSeparate(GL_BACK, GlCompare((depthControl >> 20) & 7u), bRef, bRead);
+        glStencilOpSeparate(GL_BACK, GlStencilOp((depthControl >> 23) & 7u),
+                            GlStencilOp((depthControl >> 29) & 7u),
+                            GlStencilOp((depthControl >> 26) & 7u));
+        glStencilMaskSeparate(GL_BACK, bWrite);
+      } else {
+        glStencilFuncSeparate(GL_BACK, GlCompare((depthControl >> 8) & 7u), fRef, fRead);
+        glStencilOpSeparate(GL_BACK, GlStencilOp((depthControl >> 11) & 7u),
+                            GlStencilOp((depthControl >> 17) & 7u),
+                            GlStencilOp((depthControl >> 14) & 7u));
+        glStencilMaskSeparate(GL_BACK, fWrite);
+      }
+    } else if (!prevHadDepth || (lastDepthCtrl_ & 1u) != 0u) {
+      glDisable(GL_STENCIL_TEST);
     }
-  } else {
-    glDisable(GL_STENCIL_TEST);
   }
 }
 
 void Gles3Backend::ApplyRasterizerState(uint32_t suScModeControl, uint32_t clipControl,
-                                        bool rectangles, float slopeBias, float depthBiasUnits) {
+                                        bool rectangles, float slopeBias, float depthBiasUnits,
+                                        bool forceAll) {
   // Xenos PA_SU_SC_MODE_CNTL bit 2: 0 = CCW front in screen space (Y-down), 1 = CW front in
   // screen space (Y-down). In GL_LOWER_LEFT with Y-down coordinates mapped directly to GL window Y
   // (no vertical flip), screen-space CW corresponds to GL_CCW and screen-space CCW to GL_CW.
-  const bool guestCw = ((suScModeControl >> 2) & 1u) != 0;
-  glFrontFace(guestCw ? GL_CCW : GL_CW);
+  if (forceAll || (((lastSuSc_ ^ suScModeControl) >> 2) & 1u) != 0u) {
+    const bool guestCw = ((suScModeControl >> 2) & 1u) != 0;
+    glFrontFace(guestCw ? GL_CCW : GL_CW);
+  }
 
-  if (rectangles) {
-    glDisable(GL_CULL_FACE);
-  } else {
-    const bool cullFront = (suScModeControl & 1u) != 0;
-    const bool cullBack = (suScModeControl & 2u) != 0;
-    if (cullFront && !cullBack) {
-      glEnable(GL_CULL_FACE);
-      glCullFace(GL_FRONT);
-    } else if (cullBack && !cullFront) {
-      glEnable(GL_CULL_FACE);
-      glCullFace(GL_BACK);
-    } else {
+  if (forceAll || lastRects_ != rectangles || ((lastSuSc_ ^ suScModeControl) & 3u) != 0u) {
+    if (rectangles) {
       glDisable(GL_CULL_FACE);
+    } else {
+      const bool cullFront = (suScModeControl & 1u) != 0;
+      const bool cullBack = (suScModeControl & 2u) != 0;
+      if (cullFront && !cullBack) {
+        glEnable(GL_CULL_FACE);
+        glCullFace(GL_FRONT);
+      } else if (cullBack && !cullFront) {
+        glEnable(GL_CULL_FACE);
+        glCullFace(GL_BACK);
+      } else {
+        glDisable(GL_CULL_FACE);
+      }
     }
   }
 
-  if (hasDepthClamp_) {
+  if (hasDepthClamp_ && (forceAll || (((lastClipCtrl_ ^ clipControl) >> 16) & 1u) != 0u)) {
     const bool clipDisable = ((clipControl >> 16) & 1u) != 0;
     if (clipDisable) glEnable(kGlDepthClampExt);
     else glDisable(kGlDepthClampExt);
   }
 
-  if (slopeBias != 0.0f || depthBiasUnits != 0.0f) {
-    glEnable(GL_POLYGON_OFFSET_FILL);
-    glPolygonOffset(slopeBias, depthBiasUnits);
-  } else {
-    glDisable(GL_POLYGON_OFFSET_FILL);
+  if (forceAll || lastSlopeBias_ != slopeBias || lastDepthBias_ != depthBiasUnits) {
+    if (slopeBias != 0.0f || depthBiasUnits != 0.0f) {
+      glEnable(GL_POLYGON_OFFSET_FILL);
+      glPolygonOffset(slopeBias, depthBiasUnits);
+    } else if (forceAll || lastSlopeBias_ != 0.0f || lastDepthBias_ != 0.0f) {
+      glDisable(GL_POLYGON_OFFSET_FILL);
+    }
   }
 }
 
@@ -807,21 +839,20 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
     psH = 0;
   }
   const bool pixelGenEnabled = (psH != 0) && (((regs[kRegProgramControl] >> 18) & 1u) != 0);
-  // Shaders sampling a 24-bit depth buffer (shadow projection masks, shadow depth downsample,
-  // DOF/fog depth reconstruction) or rendering blended sky/volumetric fog/particles need full
-  // FP32 highp precision so depth comparisons, inverse-projection matrices, and smooth fog/sky
-  // gradients do not quantize or band in 10-bit FP16 mediump.
   const uint32_t bc0 = regs[kRegBlendControl0];
-  const bool isAlphaBlended = (bc0 == 0x07060706u || bc0 == 0x01060106u || bc0 == 0x07010701u);
-  const bool isDepthWriteOff = ((regs[kRegDepthControl] & 4u) == 0u);
-  bool forceHighp = (psH != 0 && !ps->writesDepth && isAlphaBlended && isDepthWriteOff);
-  if (psH != 0 && !ps->writesDepth && !forceHighp) {
-    for (const XenosGlsl::TextureFetch& fetch : ps->textureFetches) {
-      if (fetch.dimension != 3u) {
-        const uint32_t tAddr = regs[kRegFetchConstants + fetch.slot * 6u + 1u] & 0xFFFFF000u;
-        if (resources_.IsResolvedDepth(tAddr)) {
-          forceHighp = true;
-          break;
+  bool forceHighp = false;
+  if constexpr (XenosGlsl::UseMediump()) {
+    const bool isAlphaBlended = (bc0 == 0x07060706u || bc0 == 0x01060106u || bc0 == 0x07010701u);
+    const bool isDepthWriteOff = ((regs[kRegDepthControl] & 4u) == 0u);
+    forceHighp = (psH != 0 && !ps->writesDepth && isAlphaBlended && isDepthWriteOff);
+    if (psH != 0 && !ps->writesDepth && !forceHighp) {
+      for (const XenosGlsl::TextureFetch& fetch : ps->textureFetches) {
+        if (fetch.dimension != 3u) {
+          const uint32_t tAddr = regs[kRegFetchConstants + fetch.slot * 6u + 1u] & 0xFFFFF000u;
+          if (resources_.IsResolvedDepth(tAddr)) {
+            forceHighp = true;
+            break;
+          }
         }
       }
     }
@@ -966,16 +997,46 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
     }
   }
 
-  // Flush any deferred 3D refraction resolve the moment a 2D / post-process / Depth-of-Field / UI
-  // color draw (!is3DColorDraw, i.e. depth-test disabled) or a color target switch arrives.
-  // Depth/stencil-only draws (depthOnly) do not touch colorTex[0], so keep pendingResolve_
-  // deferred across 2-pass depth+color refractive meshes!
-  if (!depthOnly && colorCount > 0) {
+  // Manage coplanar sibling water-tile deferred refraction resolves:
+  // Sibling opaque 3D water tiles using the same VS and sampling the same refraction target
+  // never refract through each other, so keep pendingResolve_ deferred across them. The moment
+  // a different shader samples destBase (e.g. waterfall/glass over water), or a 2D/post-process
+  // draw or target switch arrives, flush pendingResolve_ immediately before drawing!
+  if (!depthOnly && colorCount > 0 && (refractChainValid_ || pendingResolve_.valid)) {
     const bool is3DColorDraw = ((depthControl & 2u) != 0) && !isRectClear && colorCount == 1u;
-    if (pendingResolve_.valid && (!is3DColorDraw || colorTex[0] != pendingResolve_.srcTex)) {
-      FlushPendingResolve();
-      sameDestResolveStreak_ = 0u;
+    const bool isOpaqueColor = (bc0 == 0x00010001u);
+    bool samplesChainDst = false;
+    if (psH != 0) {
+      const uint32_t targetBase =
+          pendingResolve_.valid ? pendingResolve_.destBase : refractChainDstBase_;
+      const uint32_t targetAddr = targetBase & 0x1FFFF000u;
+      for (const XenosGlsl::TextureFetch& f : ps->textureFetches) {
+        if (f.dimension != 3u) {
+          const uint32_t tAddr = regs[kRegFetchConstants + f.slot * 6u + 1u] & 0x1FFFF000u;
+          if (tAddr == targetAddr) {
+            samplesChainDst = true;
+            break;
+          }
+        }
+      }
     }
+    if (refractChainValid_ && is3DColorDraw && colorTex[0] == refractChainSrcTex_ &&
+        isOpaqueColor && samplesChainDst && (refractChainVs_ == 0u || refractChainVs_ == vsH)) {
+      refractChainVs_ = vsH;
+      ++refractChainDraws_;
+    } else {
+      refractChainValid_ = false;
+      refractChainDraws_ = 0u;
+      if (pendingResolve_.valid &&
+          (!is3DColorDraw || colorTex[0] != pendingResolve_.srcTex || samplesChainDst)) {
+        FlushPendingResolve();
+      }
+    }
+    if (!is3DColorDraw) {
+      only3DMeshDrawsSinceResolve_ = false;
+    }
+  } else if (!depthOnly && colorCount > 0) {
+    const bool is3DColorDraw = ((depthControl & 2u) != 0) && !isRectClear && colorCount == 1u;
     if (!is3DColorDraw) {
       only3DMeshDrawsSinceResolve_ = false;
     }
@@ -1109,7 +1170,7 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
   const uint32_t clipCtrl = regs[kRegClipControl];
   if (stateDirty_ || lastSuSc_ != suScModeControl || lastClipCtrl_ != clipCtrl ||
       lastRects_ != rectangles || lastSlopeBias_ != hostSlope || lastDepthBias_ != hostUnits) {
-    ApplyRasterizerState(suScModeControl, clipCtrl, rectangles, hostSlope, hostUnits);
+    ApplyRasterizerState(suScModeControl, clipCtrl, rectangles, hostSlope, hostUnits, stateDirty_);
     lastSuSc_ = suScModeControl;
     lastClipCtrl_ = clipCtrl;
     lastRects_ = rectangles;
@@ -1119,17 +1180,19 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
 
   const uint32_t blendControls[4] = {
       regs[kRegBlendControl0], regs[kRegBlendControl1], regs[kRegBlendControl2], regs[kRegBlendControl3]};
-  float blendFactor[4] = {
-      RegFloat(regs, kRegBlendRed + 0), RegFloat(regs, kRegBlendRed + 1),
-      RegFloat(regs, kRegBlendRed + 2), RegFloat(regs, kRegBlendRed + 3)};
   const uint32_t effectiveColorMask = depthOnly ? 0u : colorMask;
-  if (stateDirty_ || lastColorMask_ != effectiveColorMask ||
-      std::memcmp(lastBlendCtrl_, blendControls, sizeof(blendControls)) != 0 ||
-      std::memcmp(lastBlendFactor_, blendFactor, sizeof(blendFactor)) != 0) {
-    ApplyBlendState(blendControls, effectiveColorMask, blendFactor, stateDirty_);
-    lastColorMask_ = effectiveColorMask;
-    std::memcpy(lastBlendCtrl_, blendControls, sizeof(blendControls));
-    std::memcpy(lastBlendFactor_, blendFactor, sizeof(blendFactor));
+  if (stateDirty_ || effectiveColorMask != 0u || lastColorMask_ != 0u) {
+    float blendFactor[4] = {
+        RegFloat(regs, kRegBlendRed + 0), RegFloat(regs, kRegBlendRed + 1),
+        RegFloat(regs, kRegBlendRed + 2), RegFloat(regs, kRegBlendRed + 3)};
+    if (stateDirty_ || lastColorMask_ != effectiveColorMask ||
+        std::memcmp(lastBlendCtrl_, blendControls, sizeof(blendControls)) != 0 ||
+        std::memcmp(lastBlendFactor_, blendFactor, sizeof(blendFactor)) != 0) {
+      ApplyBlendState(blendControls, effectiveColorMask, blendFactor, stateDirty_);
+      lastColorMask_ = effectiveColorMask;
+      std::memcpy(lastBlendCtrl_, blendControls, sizeof(blendControls));
+      std::memcpy(lastBlendFactor_, blendFactor, sizeof(blendFactor));
+    }
   }
 
   const uint32_t stencilRef = regs[kRegStencilRefMask];
@@ -1139,7 +1202,7 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
       lastStencilRefBF_ != stencilRefBF || lastHasDepth_ != hasDepth ||
       lastDepthPoly_ != polygonal || lastCullFront_ != cullFront || lastCullBack_ != cullBack) {
     ApplyDepthStencilState(depthControl, stencilRef, stencilRefBF, hasDepth, polygonal, cullFront,
-                           cullBack);
+                           cullBack, stateDirty_ || lastDepthCtrl_ == ~0u);
     lastDepthCtrl_ = depthControl;
     lastStencilRef_ = stencilRef;
     lastStencilRefBF_ = stencilRefBF;
@@ -1192,28 +1255,30 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
   drawConst_.targetSize[2] = 1.0f / static_cast<float>(pitch);
   drawConst_.targetSize[3] = targetH > 0 ? scaleY / static_cast<float>(targetH) : 1.0f / 720.0f;
   drawConst_.flags[0] = vteFlags | (((regs[kRegVertexControl] & 1u) != 0) ? 0x10000u : 0u);
-  drawConst_.flags[1] = alphaTestEnabled ? (colorControl & 7u) : 7u;
-  drawConst_.flags[2] = alphaTestEnabled ? regs[kRegAlphaReference] : 0u;
-  // Bitmask of active RTs using Xenos 7e3 unsigned float (k_2_10_10_10_FLOAT = 3 / 12):
-  // emulated on signed GL_RGBA16F, so fragment shaders clamp RGB to [0, 31.875] and A to [0, 1]
-  // to prevent negative/Inf HDR writes and negative (1 - src.a) blend factors on underwater/fog passes.
-  uint32_t rt7e3Mask = 0u;
-  for (uint32_t i = 0; i < 4; ++i) {
-    const uint32_t cfmt = (colorInfos[i] >> 16) & 0xFu;
-    if (cfmt == 3u || cfmt == 12u) {
-      rt7e3Mask |= (1u << i);
+  if (psH != 0u) {
+    drawConst_.flags[1] = alphaTestEnabled ? (colorControl & 7u) : 7u;
+    drawConst_.flags[2] = alphaTestEnabled ? regs[kRegAlphaReference] : 0u;
+    // Bitmask of active RTs using Xenos 7e3 unsigned float (k_2_10_10_10_FLOAT = 3 / 12):
+    // emulated on signed GL_RGBA16F, so fragment shaders clamp RGB to [0, 31.875] and A to [0, 1]
+    // to prevent negative/Inf HDR writes and negative (1 - src.a) blend factors on underwater/fog passes.
+    uint32_t rt7e3Mask = 0u;
+    for (uint32_t i = 0; i < 4; ++i) {
+      const uint32_t cfmt = (colorInfos[i] >> 16) & 0xFu;
+      if (cfmt == 3u || cfmt == 12u) {
+        rt7e3Mask |= (1u << i);
+      }
     }
-  }
-  drawConst_.flags[3] = rt7e3Mask;
-  drawConst_.pixelGen[0] = scaleX > 0.0f ? 1.0f / scaleX : 1.0f;
-  drawConst_.pixelGen[1] = scaleY > 0.0f ? 1.0f / scaleY : 1.0f;
-  drawConst_.pixelGen[2] =
-      pixelGenEnabled ? static_cast<float>((regs[kRegContextMisc] >> 8) & 0xFFu) : 0.0f;
-  drawConst_.pixelGen[3] = pixelGenEnabled ? 1.0f : 0.0f;
-  for (uint32_t i = 0; i < 4; ++i) {
-    int32_t eb = static_cast<int32_t>((colorInfos[i] >> 20) & 0x3Fu);
-    if (eb >= 32) eb -= 64;
-    drawConst_.colorExpBias[i] = (eb == 0) ? 1.0f : std::ldexp(1.0f, eb);
+    drawConst_.flags[3] = rt7e3Mask;
+    drawConst_.pixelGen[0] = scaleX > 0.0f ? 1.0f / scaleX : 1.0f;
+    drawConst_.pixelGen[1] = scaleY > 0.0f ? 1.0f / scaleY : 1.0f;
+    drawConst_.pixelGen[2] =
+        pixelGenEnabled ? static_cast<float>((regs[kRegContextMisc] >> 8) & 0xFFu) : 0.0f;
+    drawConst_.pixelGen[3] = pixelGenEnabled ? 1.0f : 0.0f;
+    for (uint32_t i = 0; i < 4; ++i) {
+      int32_t eb = static_cast<int32_t>((colorInfos[i] >> 20) & 0x3Fu);
+      if (eb >= 32) eb -= 64;
+      drawConst_.colorExpBias[i] = (eb == 0) ? 1.0f : std::ldexp(1.0f, eb);
+    }
   }
 
   const double dbT1 = sampleBreak ? sampleNowMs() : 0.0;
@@ -1250,12 +1315,15 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
       const uint32_t* words = &regs[base];
       const GLenum target = (fetch.dimension == 3u) ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D;
 
-      // Fast path: if this slot's 6 fetch words, guest writeSeq, and resolve generation
-      // are unchanged, reuse the cached GL texture/sampler and already-populated drawConst_!
+      // Fast path: if this slot's 6 fetch words and resolve generation are unchanged and the
+      // texture's guest memory range has not been dirtied since last check, reuse cached state!
       if (fetch.slot < 32u) {
         TexSlotCache& sc = texSlotCache_[fetch.slot];
-        if (sc.valid && sc.writeSeq == curWriteSeq && sc.resolveGen == resolveGen_ &&
-            std::memcmp(sc.words, words, 24u) == 0) {
+        if (sc.valid && sc.resolveGen == resolveGen_ &&
+            std::memcmp(sc.words, words, 24u) == 0 &&
+            (sc.writeSeq == curWriteSeq ||
+             (sc.watchArmed &&
+              resources_.IsRangeCleanWithSeq(sc.physAddr, sc.byteSize, sc.writeSeq, curWriteSeq)))) {
           GLuint tex = sc.tex;
           for (uint32_t c = 0; c < 4; ++c) {
             if (tex && tex == colorTex[c]) {
@@ -1289,8 +1357,10 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
       bool hwSrgb = false;
       uint32_t* hwSwizPtr = nullptr;
       const Gles3Resources::Resolved* rSurf = nullptr;
+      Gles3Resources::TexWatchMeta watchMeta{};
       const GLuint rawTex =
-          resources_.TextureFor(words, tw, th, isCube, rSurf, &hwSrgb, &hwSwizPtr);
+          resources_.TextureFor(words, tw, th, isCube, rSurf, &hwSrgb, &hwSwizPtr, curWriteSeq,
+                                &watchMeta);
       GLuint tex = rawTex;
       // Never sample an attached FBO texture!
       for (uint32_t c = 0; c < 4; ++c) {
@@ -1457,6 +1527,9 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
         sc.tex = rawTex;
         sc.smp = smp;
         sc.isCube = isCube;
+        sc.watchArmed = watchMeta.watchArmed;
+        sc.physAddr = watchMeta.physAddr;
+        sc.byteSize = watchMeta.byteSize;
         sc.swizzle = swizzle;
         sc.hwSwizzlePtr = hwSwizPtr;
         sc.writeSeq = curWriteSeq;
@@ -1642,7 +1715,7 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
     const uint32_t bytes = ((w1 >> 2) & 0xFFFFFFu) * 4u;
     size_t vbOff = 0, vbRange = 0;
     GLuint vbTbo = 0;
-    GLuint ssbo = resources_.VertexBufferFor(w0 & ~3u, bytes, vbOff, vbRange, &vbTbo);
+    GLuint ssbo = resources_.VertexBufferFor(w0 & ~3u, bytes, vbOff, vbRange, &vbTbo, curWriteSeq);
     if (!ssbo) return false;
     if (XenosGlsl::VertexTextureBuffers()) {
       if (vf.binding >= 16u || !vbTbo || vbRange < 4u) return false;
@@ -1913,7 +1986,7 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
   if (dmaIndexed && !convertQuads && !convertFan && !convertLineLoop) {
     const uint32_t resetVal = regs[kRegResetIndex];
     if (GLuint staticEbo = resources_.StaticIndexBufferFor(indexBase, indexCount, wideIndices,
-                                                           resetEnabled, resetVal)) {
+                                                           resetEnabled, resetVal, curWriteSeq)) {
       if (lastEbo_ != staticEbo) {
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, staticEbo);
         lastEbo_ = staticEbo;
@@ -2269,7 +2342,6 @@ bool Gles3Backend::ExecuteResolve(const uint32_t* regs) {
   lastResolveKey_ = key;
   lastResolveKey_.valid = isCopy && (fromDepth ? !depthClear : !colorClear);
   drawsSinceResolve_ = 0;
-  const bool wasOnly3DMeshDraws = only3DMeshDrawsSinceResolve_;
   only3DMeshDrawsSinceResolve_ = true;
 
   bool didAny = false;
@@ -2281,6 +2353,8 @@ bool Gles3Backend::ExecuteResolve(const uint32_t* regs) {
       sameDestResolveStreak_ = 0u;
       lastResolveDestBase_ = 0u;
       lastColorResolveSrcTex_ = 0u;
+      refractChainValid_ = false;
+      refractChainDraws_ = 0u;
     }
   }
   if (isCopy && !skipCopy) {
@@ -2422,7 +2496,8 @@ bool Gles3Backend::ExecuteResolve(const uint32_t* regs) {
             canDirectCopy && prevGW != 0 && dst->lastSrcTex == srcTex &&
             dst->lastSrcDrawGen == srcDrawGen && dst->lastSrcX0 == srcX0 &&
             dst->lastSrcY0 == srcY0 && dst->lastHostW == copyW && dst->lastHostH == copyH &&
-            prevWriteSeq == curWriteSeq;
+            prevWriteSeq == curWriteSeq &&
+            (!pendingResolve_.valid || pendingResolve_.dstTex != dst->tex);
         if (sameUnmodifiedSrc) {
           ++resolveStats_.skipped;
           dst->expBias = fromDepth ? 0 : expBias;
@@ -2458,19 +2533,21 @@ bool Gles3Backend::ExecuteResolve(const uint32_t* regs) {
               dst->rbSwapped != prevRb || dst->expBias != prevExp || dst->clampMode != prevClamp) {
             ++resolveGen_;
           }
-          // Consecutive full-screen 3D HDR refraction resolves to the SAME destination texture
-          // (e.g. BioShock's flowing waterstream #19..#29 resolving ed=0x0 -> 0x12c68000 11x/frame):
-          // ALWAYS execute the FIRST resolve (#18, streak == 0) immediately so 0x12c68000 contains
-          // THIS frame's fresh lit opaque scene (zero black/rainbow temporal feedback!), then
-          // coalesce subsequent consecutive full-rect 3D-mesh-only resolves (#19..#29) into a
-          // single copy flushed right before bloom/sub-rect/tonemap!
-          const bool isFullRectColorCopy =
-              !fromDepth && !colorClear && !depthClear &&
-              srcX0 == 0 && srcY0 == 0 && copyW == dst->width && copyH == dst->height;
-          // Execute every refraction resolve in command order: deferring consecutive full-rect
-          // HDR resolves causes temporal feedback / rainbow blocks in multi-pass water & glass.
-          const bool canDeferConsec = false;
-          if (canDeferConsec) {
+          // Sibling coplanar refractive water-tile resolve coalescing:
+          // Always execute the FIRST full-screen GL_RGBA16F refraction resolve immediately so dst
+          // contains THIS frame's fresh lit opaque scene. Subsequent resolves to the SAME
+          // (destBase, srcTex) after only opaque sibling draws with the exact same VS are deferred
+          // into pendingResolve_ and lazily flushed if a different shader samples destBase (or
+          // superseded when a later full resolve to the same destBase executes)!
+          const bool isFullHdrRefractCopy =
+              !fromDepth && !colorClear && !depthClear && dstFmt == GL_RGBA16F &&
+              srcX0 == 0 && srcY0 == 0 && dstX == 0 && dstY == 0 &&
+              copyW == dst->width && copyH == dst->height &&
+              srcW == dst->width && srcH == dst->height;
+          const bool canDeferSibling =
+              isFullHdrRefractCopy && refractChainValid_ && refractChainDraws_ > 0u &&
+              refractChainDstBase_ == destBase && refractChainSrcTex_ == srcTex;
+          if (canDeferSibling) {
             pendingResolve_.valid = true;
             pendingResolve_.srcTex = srcTex;
             pendingResolve_.dstTex = dst->tex;
@@ -2479,19 +2556,33 @@ bool Gles3Backend::ExecuteResolve(const uint32_t* regs) {
             pendingResolve_.srcY0 = srcY0;
             pendingResolve_.hostW = copyW;
             pendingResolve_.hostH = copyH;
+            refractChainDraws_ = 0u;
             ++sameDestResolveStreak_;
             ++resolveStats_.skipped;
             didAny = true;
           } else {
-          FlushPendingResolve();
-          if (isFullRectColorCopy) {
+          if (isFullHdrRefractCopy && pendingResolve_.valid &&
+              pendingResolve_.destBase == destBase && pendingResolve_.dstTex == dst->tex) {
+            // This full-surface resolve completely overwrites the deferred copy to the same dst.
+            pendingResolve_.valid = false;
+          } else {
+            FlushPendingResolve();
+          }
+          if (isFullHdrRefractCopy) {
             lastResolveDestBase_ = destBase;
             lastColorResolveSrcTex_ = srcTex;
             sameDestResolveStreak_ = 1u;
+            refractChainDstBase_ = destBase;
+            refractChainSrcTex_ = srcTex;
+            refractChainVs_ = 0u;
+            refractChainDraws_ = 0u;
+            refractChainValid_ = true;
           } else {
             lastResolveDestBase_ = 0u;
             lastColorResolveSrcTex_ = 0u;
             sameDestResolveStreak_ = 0u;
+            refractChainValid_ = false;
+            refractChainDraws_ = 0u;
           }
           ++resolveStats_.directCopy;
           if (gpuProfActive_) {
@@ -2544,6 +2635,8 @@ bool Gles3Backend::ExecuteResolve(const uint32_t* regs) {
           lastResolveDestBase_ = 0u;
           lastColorResolveSrcTex_ = 0u;
           sameDestResolveStreak_ = 0u;
+          refractChainValid_ = false;
+          refractChainDraws_ = 0u;
           SetShadingRate(0x96A6u);
           ++resolveGen_;
           dst->lastSrcTex = 0;

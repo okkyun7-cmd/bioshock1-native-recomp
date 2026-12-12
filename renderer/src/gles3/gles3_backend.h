@@ -109,9 +109,9 @@ class Gles3Backend {
                        const float blendFactor[4], bool forceAll);
   void ApplyDepthStencilState(uint32_t depthControl, uint32_t stencilRefMask,
                               uint32_t stencilRefMaskBF, bool hasDepth, bool polygonal,
-                              bool cullFront, bool cullBack);
+                              bool cullFront, bool cullBack, bool forceAll);
   void ApplyRasterizerState(uint32_t suScModeControl, uint32_t clipControl, bool rectangles,
-                            float slopeBias, float depthBiasUnits);
+                            float slopeBias, float depthBiasUnits, bool forceAll);
 
   std::mutex surfaceMutex_;
   ANativeWindow* pendingWindow_ = nullptr;
@@ -177,6 +177,9 @@ class Gles3Backend {
     GLuint tex = 0;
     GLuint smp = 0;
     bool isCube = false;
+    bool watchArmed = false;
+    uint32_t physAddr = 0;
+    uint32_t byteSize = 0;
     uint32_t swizzle = 0x688u;
     uint32_t* hwSwizzlePtr = nullptr;
     uint32_t writeSeq = 0;
@@ -275,6 +278,16 @@ class Gles3Backend {
   GLuint lastColorResolveSrcTex_ = 0;
   uint32_t sameDestResolveStreak_ = 0;
   bool only3DMeshDrawsSinceResolve_ = true;
+  // Sibling coplanar refractive water-tile resolve coalescing:
+  // BioShock splits floor water into ~22 adjacent non-overlapping tiles using the same VS and
+  // issues a full 1280x720 HDR refraction resolve before every single tile. Deferring sibling
+  // copies and lazily flushing if a different shader samples destBase eliminates ~20 full-screen
+  // GMEM flushes/frame while preserving exact refraction for any overlapping waterfall/glass!
+  Gles3Shaders::Handle refractChainVs_ = 0;
+  uint32_t refractChainDstBase_ = 0;
+  GLuint refractChainSrcTex_ = 0;
+  uint32_t refractChainDraws_ = 0;
+  bool refractChainValid_ = false;
   struct PendingResolve {
     bool valid = false;
     GLuint srcTex = 0;

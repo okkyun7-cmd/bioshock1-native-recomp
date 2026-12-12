@@ -145,6 +145,13 @@ class Gles3Shaders {
   std::vector<Stage> stages_;
   std::unordered_map<uint64_t, Handle> byHash_;
   std::unordered_map<ProgramKey, GLuint, ProgramKeyHash> programs_;
+  struct ProgL1Entry {
+    Handle vs = 0;
+    Handle ps = 0;
+    uint8_t flags = 0;
+    GLuint prog = 0;
+  };
+  ProgL1Entry progL1_[256] = {};
   std::unordered_map<HashProgramKey, GLuint, HashProgramKeyHash> prewarmed_;
   std::unordered_set<ProgramKey, ProgramKeyHash> inFlight_;
   Handle current_[2] = {0, 0};

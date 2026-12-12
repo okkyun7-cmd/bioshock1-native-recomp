@@ -364,6 +364,7 @@ void CustomXenosGraphicsDriver::LoadShaderMicrocode(bool pixel, const uint8_t* b
 
 void CustomXenosGraphicsDriver::WorkerLoop(std::stop_token stop) {
   pthread_setname_np(pthread_self(), "BS1-GLES3");
+  setpriority(PRIO_PROCESS, 0, -4);
   if (!backend_.EnsureInitialized(memory_, watch_)) {
     GLESERR("Gles3Backend failed to initialize on GPU worker thread!");
     return;
@@ -534,7 +535,7 @@ bool CustomXenosGraphicsDriver::ExecuteDrawPacket(DwordReader& reader, uint32_t 
   }
   reader.Advance(countRemaining);
 
-  const uint32_t viz = ReadRegister(static_cast<uint32_t>(rex::xenos::Register::PA_SC_VIZ_QUERY));
+  const uint32_t viz = registers_[static_cast<uint32_t>(rex::xenos::Register::PA_SC_VIZ_QUERY)];
   if ((viz & 1u) != 0 && (viz & 0x100u) != 0) return true;
 
   if (!frameStarted_) {
@@ -551,11 +552,16 @@ bool CustomXenosGraphicsDriver::ExecuteDrawPacket(DwordReader& reader, uint32_t 
     g_profResolveMs += std::chrono::duration<double, std::milli>(t1 - t0).count();
     ++g_profResolves;
   } else if (mode != 0u) {
-    const auto t0 = std::chrono::steady_clock::now();
-    backend_.ExecuteDraw(registers_.data(), initiator, indexBase, memory_, vsConstGen_, psConstGen_,
-                         boolConstGen_);
-    const auto t1 = std::chrono::steady_clock::now();
-    g_profDrawMs += std::chrono::duration<double, std::milli>(t1 - t0).count();
+    if ((g_profDraws & 15u) == 0u) {
+      const auto t0 = std::chrono::steady_clock::now();
+      backend_.ExecuteDraw(registers_.data(), initiator, indexBase, memory_, vsConstGen_,
+                           psConstGen_, boolConstGen_);
+      const auto t1 = std::chrono::steady_clock::now();
+      g_profDrawMs += std::chrono::duration<double, std::milli>(t1 - t0).count() * 16.0;
+    } else {
+      backend_.ExecuteDraw(registers_.data(), initiator, indexBase, memory_, vsConstGen_,
+                           psConstGen_, boolConstGen_);
+    }
     ++g_profDraws;
   }
   return true;

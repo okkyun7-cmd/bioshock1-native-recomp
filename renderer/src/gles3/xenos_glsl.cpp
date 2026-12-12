@@ -1599,7 +1599,7 @@ Translation Translate(const std::vector<uint32_t>& words, bool pixel) {
   // Keep full IEEE FP32 highp in pixel shaders: Unreal Engine 2.5 passes world-space
   // distances/fog reciprocals (<6.1e-5 or >65504) in pc[] and GPRs that flush to 0 or
   // overflow to Inf/NaN in FP16 mediump.
-  const bool useMediump = false;
+  const bool useMediump = UseMediump();
 
   // Analyze which GPRs r[0..31] are actually referenced and whether relative GPR indexing is used.
   const bool hasRelativeGpr = (translator.body.find("r[(") != std::string::npos);

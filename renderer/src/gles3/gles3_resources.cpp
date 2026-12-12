@@ -827,13 +827,16 @@ void Gles3Resources::DestroyScaledTargets() {
     if (r.tex) glDeleteTextures(1, &r.tex);
   }
   resolved_.clear();
+  resolvedBloomMask_ = 0;
   resolvedDepthCount_ = 0;
   lastFrontbuffer_ = nullptr;
 }
 
 void Gles3Resources::RebuildResolvedDepthList() {
+  resolvedBloomMask_ = 0;
   resolvedDepthCount_ = 0;
   for (const auto& [addr, r] : resolved_) {
+    resolvedBloomMask_ |= ResolvedBloomBits(addr);
     if (r.isDepth && r.tex && resolvedDepthCount_ < 16u) {
       resolvedDepthAddrs_[resolvedDepthCount_++] = addr;
     }
@@ -888,6 +891,8 @@ void Gles3Resources::ClearDepthTextureOne(GLuint tex) {
 
 void Gles3Resources::Shutdown() {
   DestroyScaledTargets();
+  ClearTexL1();
+  ClearSamplerL1();
   for (auto& [k, t] : textures_) {
     if (t.tex) glDeleteTextures(1, &t.tex);
   }
@@ -1003,8 +1008,13 @@ bool Gles3Resources::RangeDirtiedSince(uint32_t start, uint32_t end, uint32_t af
 
 bool Gles3Resources::NeedsRefresh(uint32_t physStart, uint32_t physEnd, uint32_t& uploadSeq,
                                   uint64_t prevUsedFrame, uint64_t volatileUntilFrame,
-                                  bool& watchArmed, bool& watchHitOut) const {
-  const uint32_t curSeq = writeSeq_.load(std::memory_order_acquire);
+                                  bool& watchArmed, bool& watchHitOut, uint32_t curWriteSeq) const {
+  const uint32_t curSeq =
+      (curWriteSeq != 0u) ? curWriteSeq : writeSeq_.load(std::memory_order_acquire);
+  if (uploadSeq == curSeq && watchArmed) {
+    watchHitOut = false;
+    return false;
+  }
   watchHitOut = (uploadSeq != curSeq) && RangeDirtiedSince(physStart, physEnd, uploadSeq);
   if (watchHitOut) {
     watchArmed = false;
@@ -1082,6 +1092,7 @@ void Gles3Resources::SetAnisotropy(uint32_t aniso) {
     if (s) glDeleteSamplers(1, &s);
   }
   samplers_.clear();
+  ClearSamplerL1();
 }
 
 bool Gles3Resources::BeginFrame(uint64_t frame) {
@@ -1161,20 +1172,21 @@ bool Gles3Resources::BeginFrame(uint64_t frame) {
           ++it;
         }
       }
+      if (evicted > 0u) ClearTexL1();
     }
     // Evict dead menu/loading-screen resolved targets not written for 300+ frames so stale
     // resolves can never shadow newly loaded level textures if guest physical memory is reused.
-    bool evictedDepth = false;
+    bool evictedResolved = false;
     for (auto it = resolved_.begin(); it != resolved_.end();) {
       if (frame_ > it->second.lastFrame + 300u && &it->second != lastFrontbuffer_) {
-        if (it->second.isDepth) evictedDepth = true;
+        evictedResolved = true;
         if (it->second.tex) glDeleteTextures(1, &it->second.tex);
         it = resolved_.erase(it);
       } else {
         ++it;
       }
     }
-    if (evictedDepth) RebuildResolvedDepthList();
+    if (evictedResolved) RebuildResolvedDepthList();
   }
   if (std::fabs(requestedScale_ - scale_) > 0.01f) {
     scale_ = requestedScale_;
@@ -1507,8 +1519,7 @@ Gles3Resources::Resolved* Gles3Resources::ResolvedFor(uint32_t base, uint32_t wi
   return &ins->second;
 }
 
-const Gles3Resources::Resolved* Gles3Resources::ResolvedAt(uint32_t base) const {
-  const uint32_t addr = base & 0x1FFFF000u;
+const Gles3Resources::Resolved* Gles3Resources::ResolvedAtSlow(uint32_t addr) const {
   auto it = resolved_.find(addr);
   return it != resolved_.end() ? &it->second : nullptr;
 }
@@ -1675,10 +1686,12 @@ void Gles3Resources::UploadTextureData(GuestTexture& tex, const uint32_t words[6
 
 GLuint Gles3Resources::TextureFor(const uint32_t words[6], uint32_t& widthOut, uint32_t& heightOut,
                                   bool& isCubeOut, const Resolved*& resolvedOut,
-                                  bool* hwSrgbOut, uint32_t** hwSwizzlePtrOut) {
+                                  bool* hwSrgbOut, uint32_t** hwSwizzlePtrOut,
+                                  uint32_t curWriteSeq, TexWatchMeta* watchMetaOut) {
   resolvedOut = nullptr;
   if (hwSrgbOut) *hwSrgbOut = false;
   if (hwSwizzlePtrOut) *hwSwizzlePtrOut = nullptr;
+  if (watchMetaOut) *watchMetaOut = TexWatchMeta{};
   const uint32_t fmtId = words[1] & 0x3Fu;
   const uint32_t baseAddr = (words[1] & 0xFFFFF000u) & kPhysicalMask;
   const uint32_t dimension = (words[5] >> 9) & 3u;
@@ -1704,19 +1717,24 @@ GLuint Gles3Resources::TextureFor(const uint32_t words[6], uint32_t& widthOut, u
           (fmtId == 18u || fmtId == 19u || fmtId == 20u || fmtId == 49u || fmtId == 51u ||
            fmtId == 52u || fmtId == 53u || fmtId == 59u);
       const bool dirtied =
-          watch_ && RangeDirtiedSince(baseAddr, baseAddr + 4096u, r->lastWriteSeq);
+          watch_ && (curWriteSeq == 0u || curWriteSeq != r->lastWriteSeq) &&
+          RangeDirtiedSince(baseAddr, baseAddr + 4096u, r->lastWriteSeq);
       if (isCompressedFmt || dirtied) {
         const uint32_t rAddr = baseAddr & 0x1FFFF000u;
         if (lastFrontbuffer_ == r) lastFrontbuffer_ = nullptr;
         if (r->tex) glDeleteTextures(1, &resolved_[rAddr].tex);
-        const bool wasDepth = r->isDepth;
         resolved_.erase(rAddr);
-        if (wasDepth) RebuildResolvedDepthList();
+        RebuildResolvedDepthList();
       } else {
         widthOut = r->guestWidth > 0 ? r->guestWidth : r->width;
         heightOut = r->guestHeight > 0 ? r->guestHeight : r->height;
         resolvedOut = r;
         if (hwSwizzlePtrOut) *hwSwizzlePtrOut = &r->hwSwizzle;
+        if (watchMetaOut) {
+          watchMetaOut->physAddr = baseAddr;
+          watchMetaOut->byteSize = 4096u;
+          watchMetaOut->watchArmed = (watch_ != nullptr);
+        }
         return r->tex;
       }
     }
@@ -1734,9 +1752,16 @@ GLuint Gles3Resources::TextureFor(const uint32_t words[6], uint32_t& widthOut, u
     key = (key ^ kw) * 1099511628211ULL;
   }
 
-  auto it = textures_.find(key);
-  if (it != textures_.end()) {
-    GuestTexture& t = it->second;
+  const uint32_t texL1Slot = static_cast<uint32_t>(key ^ (key >> 11) ^ (key >> 22)) & 255u;
+  GuestTexture* foundTex = nullptr;
+  if (texL1_[texL1Slot].ptr && texL1_[texL1Slot].key == key) {
+    foundTex = texL1_[texL1Slot].ptr;
+  } else if (auto it = textures_.find(key); it != textures_.end()) {
+    foundTex = &it->second;
+    texL1_[texL1Slot] = TexL1Entry{key, foundTex};
+  }
+  if (foundTex) {
+    GuestTexture& t = *foundTex;
     const uint64_t prevUsedFrame = t.lastFrame;
     t.lastFrame = frame_;
     bool watchHit = false;
@@ -1744,7 +1769,7 @@ GLuint Gles3Resources::TextureFor(const uint32_t words[6], uint32_t& widthOut, u
     if (watch_) {
       needCheck = t.byteSize > 0 &&
                   NeedsRefresh(t.address, t.address + t.byteSize, t.uploadSeq, prevUsedFrame,
-                               t.dynamicUntilFrame, t.watchArmed, watchHit);
+                               t.dynamicUntilFrame, t.watchArmed, watchHit, curWriteSeq);
     } else {
       const bool isDynamic = frame_ <= t.dynamicUntilFrame;
       const uint64_t stableInterval = t.compressed ? 30u : 3u;
@@ -1775,12 +1800,18 @@ GLuint Gles3Resources::TextureFor(const uint32_t words[6], uint32_t& widthOut, u
     if (t.tex) {
       if (hwSrgbOut) *hwSrgbOut = t.hwSrgb;
       if (hwSwizzlePtrOut) *hwSwizzlePtrOut = &t.hwSwizzle;
+      if (watchMetaOut) {
+        watchMetaOut->physAddr = t.address;
+        watchMetaOut->byteSize = t.byteSize;
+        watchMetaOut->watchArmed = t.watchArmed;
+      }
       return t.tex;
     }
     return isCubeOut ? whiteTexCube_ : whiteTex2D_;
   }
 
   GuestTexture& t = textures_[key];
+  texL1_[texL1Slot] = TexL1Entry{key, &t};
   t.lastFrame = frame_;
   t.uploadSeq = writeSeq_.load(std::memory_order_acquire);
   UploadTextureData(t, words, wantSrgb);
@@ -1791,6 +1822,11 @@ GLuint Gles3Resources::TextureFor(const uint32_t words[6], uint32_t& widthOut, u
   if (t.tex) {
     if (hwSrgbOut) *hwSrgbOut = t.hwSrgb;
     if (hwSwizzlePtrOut) *hwSwizzlePtrOut = &t.hwSwizzle;
+    if (watchMetaOut) {
+      watchMetaOut->physAddr = t.address;
+      watchMetaOut->byteSize = t.byteSize;
+      watchMetaOut->watchArmed = t.watchArmed;
+    }
     return t.tex;
   }
   return isCubeOut ? whiteTexCube_ : whiteTex2D_;
@@ -1880,7 +1916,8 @@ void Gles3Resources::UploadVertexTbo(VertexBuffer& vb, const uint8_t* ptr, uint3
 }
 
 GLuint Gles3Resources::VertexBufferFor(uint32_t address, uint32_t bytes, size_t& offsetOut,
-                                       size_t& rangeSizeOut, GLuint* tboOut) {
+                                       size_t& rangeSizeOut, GLuint* tboOut,
+                                       uint32_t curWriteSeq) {
   offsetOut = 0;
   rangeSizeOut = 0;
   if (tboOut) *tboOut = 0;
@@ -2016,7 +2053,7 @@ GLuint Gles3Resources::VertexBufferFor(uint32_t address, uint32_t bytes, size_t&
     if (watch_) {
       needCheck = (wanted > vb.uploadedBytes) ||
                   NeedsRefresh(phys, phys + wanted, vb.uploadSeq, prevUsedFrame,
-                               vb.volatileUntilFrame, vb.watchArmed, watchHit);
+                               vb.volatileUntilFrame, vb.watchArmed, watchHit, curWriteSeq);
     } else {
       const bool isVolatile = (frame_ <= vb.volatileUntilFrame);
       needCheck = (wanted > vb.uploadedBytes) || isVolatile ||
@@ -2124,9 +2161,10 @@ GLuint Gles3Resources::VertexBufferFor(uint32_t address, uint32_t bytes, size_t&
 }
 
 GLuint Gles3Resources::StaticIndexBufferFor(uint32_t address, uint32_t count, bool wide,
-                                            bool resetEnabled, uint32_t resetIdx) {
+                                            bool resetEnabled, uint32_t resetIdx,
+                                            uint32_t curWriteSeq) {
   const uint32_t phys = address & kPhysicalMask;
-  if (phys == 0 || count < 12u) return 0;
+  if (phys == 0 || count < 6u) return 0;
   const uint32_t elemBytes = wide ? 4u : 2u;
   const uint32_t rawBytes = count * elemBytes;
   const uint8_t* ptr = PhysicalPtr(phys, rawBytes);
@@ -2154,7 +2192,7 @@ GLuint Gles3Resources::StaticIndexBufferFor(uint32_t address, uint32_t count, bo
       bool needCheck = false;
       if (watch_) {
         needCheck = NeedsRefresh(phys, phys + rawBytes, ib.uploadSeq, prevUsedFrame,
-                                 ib.volatileUntilFrame, ib.watchArmed, watchHit);
+                                 ib.volatileUntilFrame, ib.watchArmed, watchHit, curWriteSeq);
       } else {
         needCheck = (frame_ >= ib.lastCheckedFrame + 16u);
       }
@@ -2287,7 +2325,14 @@ GLuint Gles3Resources::SamplerFor(const uint32_t words[6]) {
                        (static_cast<uint64_t>(clampZ) << 6) | (static_cast<uint64_t>(magFilter) << 9) |
                        (static_cast<uint64_t>(minFilter) << 11) | (static_cast<uint64_t>(mipFilter) << 13) |
                        (static_cast<uint64_t>(borderColor) << 15) | (static_cast<uint64_t>(effAniso) << 20);
-  if (auto it = samplers_.find(key); it != samplers_.end()) return it->second;
+  const uint32_t sSlot = static_cast<uint32_t>(key ^ (key >> 6) ^ (key >> 12) ^ (key >> 18)) & 63u;
+  if (samplerL1_[sSlot].sampler != 0u && samplerL1_[sSlot].key == key) {
+    return samplerL1_[sSlot].sampler;
+  }
+  if (auto it = samplers_.find(key); it != samplers_.end()) {
+    samplerL1_[sSlot] = SamplerL1Entry{key, it->second};
+    return it->second;
+  }
 
   GLuint s = 0;
   glGenSamplers(1, &s);
@@ -2324,6 +2369,7 @@ GLuint Gles3Resources::SamplerFor(const uint32_t words[6]) {
     glSamplerParameterfv(s, 0x1004 /* GL_TEXTURE_BORDER_COLOR */, bc);
   }
   samplers_[key] = s;
+  samplerL1_[sSlot] = SamplerL1Entry{key, s};
   return s;
 }
 

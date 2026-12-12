@@ -40,6 +40,9 @@ Translation Translate(const std::vector<uint32_t>& words, bool pixel);
 void SetVertexTextureBuffers(bool enabled);
 bool VertexTextureBuffers();
 
+/** Whether translated pixel shaders emit FP16 mediump variants requiring BS1_HIGHP overrides. */
+constexpr bool UseMediump() { return false; }
+
 /** Version hash for invalidating disk binary shader caches when translator output changes. */
 uint64_t Version();
 

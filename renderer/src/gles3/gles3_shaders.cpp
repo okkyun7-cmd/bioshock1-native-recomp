@@ -312,6 +312,7 @@ void Gles3Shaders::Shutdown() {
     if (prog) glDeleteProgram(prog);
   }
   programs_.clear();
+  std::memset(progL1_, 0, sizeof(progL1_));
   for (Stage& s : stages_) {
     if (s.shader) glDeleteShader(s.shader);
     for (uint32_t v = 1; v < 8; ++v) {
@@ -743,10 +744,20 @@ void Gles3Shaders::SaveProgramBinary(GLuint prog, uint64_t vsHash, uint64_t psHa
 
 GLuint Gles3Shaders::GetLinkedProgram(Handle vsHandle, Handle psHandle, bool rectangles,
                                       bool alphaTest, bool pixelGen, bool forceHighp) {
-  if (completedCount_.load(std::memory_order_acquire) != 0u) {
+  if (completedCount_.load(std::memory_order_relaxed) != 0u) {
     PollCompleted();
   }
   if (vsHandle == 0 || vsHandle >= stages_.size()) return 0;
+  const uint8_t pFlags = static_cast<uint8_t>(
+      (rectangles ? 1u : 0u) | (alphaTest ? 2u : 0u) | (pixelGen ? 4u : 0u) |
+      (forceHighp ? 8u : 0u));
+  const uint32_t l1Idx =
+      ((vsHandle * 2654435761u) ^ (psHandle * 40503u) ^ (static_cast<uint32_t>(pFlags) * 131u)) &
+      255u;
+  if (progL1_[l1Idx].prog != 0u && progL1_[l1Idx].vs == vsHandle && progL1_[l1Idx].ps == psHandle &&
+      progL1_[l1Idx].flags == pFlags) {
+    return progL1_[l1Idx].prog;
+  }
   Stage& vs = stages_[vsHandle];
   if (vs.failed) return 0;
   Stage* ps = (psHandle != 0 && psHandle < stages_.size()) ? &stages_[psHandle] : nullptr;
@@ -757,6 +768,9 @@ GLuint Gles3Shaders::GetLinkedProgram(Handle vsHandle, Handle psHandle, bool rec
 
   ProgramKey key{vsHandle, psHandle, rectangles, useAlpha, usePixelGen, useHighp};
   if (auto it = programs_.find(key); it != programs_.end()) {
+    if (it->second != 0u) {
+      progL1_[l1Idx] = ProgL1Entry{vsHandle, psHandle, pFlags, it->second};
+    }
     return it->second;
   }
 
@@ -766,6 +780,9 @@ GLuint Gles3Shaders::GetLinkedProgram(Handle vsHandle, Handle psHandle, bool rec
     const GLuint prog = pit->second;
     prewarmed_.erase(pit);
     programs_[key] = prog;
+    if (prog != 0u) {
+      progL1_[l1Idx] = ProgL1Entry{vsHandle, psHandle, pFlags, prog};
+    }
     return prog;
   }
 
