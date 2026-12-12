@@ -14,9 +14,13 @@
 #include <filesystem>
 #include <thread>
 
+#include <dlfcn.h>
 #include <pthread.h>
+#include <sched.h>
 #include <sys/resource.h>
+#include <sys/syscall.h>
 #include <unistd.h>
+#include <fstream>
 
 #include "bs1_filelog.h"
 #define GLESLOG(...) BS1_GLES_LOG_IMPL(ANDROID_LOG_INFO, __VA_ARGS__)
@@ -45,6 +49,110 @@ inline uint32_t ByteSwap32(uint32_t v) { return __builtin_bswap32(v); }
 
 inline uint32_t SwapGpuEndian(uint32_t v, uint32_t endian) {
   return rex::xenos::GPUSwap(v, static_cast<rex::xenos::Endian>(endian & 3u));
+}
+
+// Dynamic Android Performance Hint (ADPF, API 31+) wrapper: reports actual GPU-thread frame work
+// duration against a 16.67ms (60 FPS) deadline so Qualcomm PowerHAL boosts big/prime clocks on RP Duo.
+struct AdpfHintSession {
+  void* lib = nullptr;
+  void* session = nullptr;
+  using GetManagerFn = void* (*)();
+  using CreateSessionFn = void* (*)(void*, const int32_t*, size_t, int64_t);
+  using ReportDurationFn = int (*)(void*, int64_t);
+  using CloseSessionFn = void (*)(void*);
+  ReportDurationFn reportFn = nullptr;
+  CloseSessionFn closeFn = nullptr;
+
+  void Init(int64_t targetNs) {
+    lib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+    if (!lib) return;
+    auto getMgr = reinterpret_cast<GetManagerFn>(dlsym(lib, "APerformanceHint_getManager"));
+    auto createSess =
+        reinterpret_cast<CreateSessionFn>(dlsym(lib, "APerformanceHint_createSession"));
+    reportFn =
+        reinterpret_cast<ReportDurationFn>(dlsym(lib, "APerformanceHint_reportActualWorkDuration"));
+    closeFn = reinterpret_cast<CloseSessionFn>(dlsym(lib, "APerformanceHint_closeSession"));
+    if (!getMgr || !createSess || !reportFn || !closeFn) return;
+    void* mgr = getMgr();
+    if (!mgr) return;
+    const int32_t tid = static_cast<int32_t>(syscall(SYS_gettid));
+    session = createSess(mgr, &tid, 1, targetNs);
+    if (session) {
+      GLESLOG("ADPF: created 60fps performance hint session for BS1-GLES3 (tid=%d, target=%.2fms)",
+              tid, static_cast<double>(targetNs) * 1e-6);
+    }
+  }
+
+  void Report(int64_t actualNs) {
+    if (session && reportFn && actualNs > 0) {
+      reportFn(session, actualNs);
+    }
+  }
+
+  void Shutdown() {
+    if (session && closeFn) {
+      closeFn(session);
+      session = nullptr;
+    }
+    if (lib) {
+      dlclose(lib);
+      lib = nullptr;
+    }
+  }
+};
+
+AdpfHintSession g_adpfSession;
+std::chrono::steady_clock::time_point g_frameStartTime{};
+bool g_frameStartValid = false;
+
+void PinRenderThreadToFastCores() {
+  uint32_t freqs[16] = {};
+  uint32_t maxFreq = 0;
+  uint32_t minFreq = 0xFFFFFFFFu;
+  int numCpus = 0;
+  for (int c = 0; c < 16; ++c) {
+    char path[96];
+    std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", c);
+    std::ifstream f(path);
+    uint32_t khz = 0;
+    if (!(f >> khz) || khz == 0) continue;
+    freqs[c] = khz;
+    if (khz > maxFreq) maxFreq = khz;
+    if (khz < minFreq) minFreq = khz;
+    numCpus = c + 1;
+  }
+  if (numCpus <= 1 || maxFreq == 0 || maxFreq == minFreq) return;
+
+  // Count how many cores share the absolute highest frequency (e.g. RP Duo 1+4+3 has 1 Prime core
+  // cpu7 + 4 Big cores cpu3..6 + 3 LITTLE cores cpu0..2). Pinning BS1-GLES3 exclusively to the
+  // Prime core keeps it off the 3 slow LITTLE cores AND isolates its L2 cache from the 4 PPC guest
+  // CPU threads on the Big cluster!
+  int primeCount = 0;
+  int primeCpu = -1;
+  for (int c = 0; c < numCpus; ++c) {
+    if (freqs[c] == maxFreq) {
+      ++primeCount;
+      primeCpu = c;
+    }
+  }
+  cpu_set_t mask;
+  CPU_ZERO(&mask);
+  if (primeCount == 1 && primeCpu >= 0) {
+    CPU_SET(primeCpu, &mask);
+  } else {
+    for (int c = 0; c < numCpus; ++c) {
+      if (freqs[c] > minFreq) CPU_SET(c, &mask);
+    }
+  }
+  if (sched_setaffinity(0, sizeof(mask), &mask) == 0) {
+    if (primeCount == 1 && primeCpu >= 0) {
+      GLESLOG("RP-DUO-OPT: pinned BS1-GLES3 to prime core cpu%d (maxFreq=%u kHz, minFreq=%u kHz)",
+              primeCpu, maxFreq, minFreq);
+    } else {
+      GLESLOG("RP-DUO-OPT: pinned BS1-GLES3 to fast cores (>%u kHz, maxFreq=%u kHz)",
+              minFreq, maxFreq);
+    }
+  }
 }
 
 }  // namespace
@@ -368,7 +476,11 @@ void CustomXenosGraphicsDriver::WorkerLoop(std::stop_token stop) {
   if (getpriority(PRIO_PROCESS, 0) > -16) {
     setpriority(PRIO_PROCESS, 0, -16);
   }
+  PinRenderThreadToFastCores();
+  g_adpfSession.Init(16666667LL);
+  g_frameStartValid = false;
   if (!backend_.EnsureInitialized(memory_, watch_)) {
+    g_adpfSession.Shutdown();
     GLESERR("Gles3Backend failed to initialize on GPU worker thread!");
     return;
   }
@@ -435,6 +547,7 @@ void CustomXenosGraphicsDriver::WorkerLoop(std::stop_token stop) {
     }
   }
 
+  g_adpfSession.Shutdown();
   backend_.ShutdownOnGpuThread();
 }
 
@@ -556,6 +669,8 @@ bool CustomXenosGraphicsDriver::ExecuteDrawPacket(DwordReader& reader, uint32_t 
 
   if (!frameStarted_) {
     frameStarted_ = true;
+    g_frameStartTime = std::chrono::steady_clock::now();
+    g_frameStartValid = true;
     ApplyLiveSettings();
     backend_.BeginFrame(frameIndex_);
   }
@@ -632,6 +747,14 @@ bool CustomXenosGraphicsDriver::ExecuteType3(DwordReader& reader, uint32_t packe
                                 gammaLut_, lutVersion_, lutWritten_);
         const auto t1 = std::chrono::steady_clock::now();
         g_profPresentMs += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        if (g_frameStartValid) {
+          // Report CPU+driver render work duration (excluding VSync sleep inside eglSwapBuffers)
+          // to Android ADPF so PowerHAL boosts CPU clocks whenever work approaches 16.67ms.
+          const int64_t workNs =
+              std::chrono::duration_cast<std::chrono::nanoseconds>(t0 - g_frameStartTime).count();
+          g_adpfSession.Report(workNs);
+          g_frameStartValid = false;
+        }
         ++frameIndex_;
         frameStarted_ = false;
       }

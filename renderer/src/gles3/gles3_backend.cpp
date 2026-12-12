@@ -807,7 +807,7 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
     case 2: glTopo = GL_LINES; break;
     case 3: glTopo = GL_LINE_STRIP; break;
     case 4: glTopo = GL_TRIANGLES; break;
-    case 5: glTopo = GL_TRIANGLES; convertFan = true; break;
+    case 5: glTopo = GL_TRIANGLE_FAN; break;
     case 6: glTopo = GL_TRIANGLE_STRIP; break;
     case 8: glTopo = GL_TRIANGLES; rectangles = true; break;
     case 12: glTopo = GL_LINE_STRIP; convertLineLoop = true; break;
@@ -1227,6 +1227,11 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
         primaryColor->internalFormat == GL_RGBA16F && targetW >= 800u && targetH >= 420u &&
         ((depthControl & 2u) != 0) && !rectangles && !ps->writesDepth) {
       wantRate = 0x96A9u;  // 2x2
+    } else if (depthOnly && psH == 0 && !rectangles && targetW >= 800u && targetH >= 420u &&
+               lastShadingRate_ == 0x96A9u) {
+      // Depth/stencil rasterization always runs at full 1x1 resolution regardless of VRS rate;
+      // keeping 2x2 across interleaved depth/stencil-only draws avoids ~70 Adreno VRS toggles/frame.
+      wantRate = 0x96A9u;
     }
     SetShadingRate(wantRate);
   }

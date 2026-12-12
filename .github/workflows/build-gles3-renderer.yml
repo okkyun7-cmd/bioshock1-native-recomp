@@ -60,6 +60,8 @@ jobs:
 
           CXXFLAGS=(
             -std=c++23 -O3 -DNDEBUG
+            -flto=thin
+            -fno-math-errno -fno-trapping-math
             -march=armv8.2-a+fp16+dotprod+crc
             -fPIC -fvisibility=hidden -fvisibility-inlines-hidden
             -D__ANDROID__
@@ -90,7 +92,7 @@ jobs:
             wait "$pid"
           done
 
-          "$CXX" -shared \
+          "$CXX" -shared -O3 -flto=thin -fuse-ld=lld \
             -Wl,-soname,librexgpu-xenos-custom.so \
             -Wl,--unresolved-symbols=ignore-all \
             -Wl,--no-as-needed \
