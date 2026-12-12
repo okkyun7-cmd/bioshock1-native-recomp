@@ -302,6 +302,8 @@ class Gles3Resources final : public rex::IPhysicalWriteListener {
   uint32_t freeTboPoolCount_ = 0;
 
   uint64_t frame_ = 0;
+  uint64_t vbEvictFrame_ = 0;
+  uint64_t ibEvictFrame_ = 0;
   std::unordered_map<uint64_t, uint32_t> classRows_;
   std::unordered_map<uint64_t, ColorTarget> colorTargets_;
   std::unordered_map<uint64_t, DepthTarget> depthTargets_;

@@ -1135,30 +1135,43 @@ bool Gles3Resources::BeginFrame(uint64_t frame) {
       if (erasedAny) ClearVbL1();
     }
   } else if ((frame_ & 15u) == 0u && vertexBuffers_.size() > 512u) {
-    uint32_t evicted = 0;
-    for (auto it = vertexBuffers_.begin(); it != vertexBuffers_.end() && evicted < 8u;) {
-      if (frame_ > it->second.lastFrame + 300u) {
+    bool erasedAny = false;
+    uint32_t ssboEvicted = 0;
+    for (auto it = vertexBuffers_.begin(); it != vertexBuffers_.end();) {
+      if (it->second.ssbo == 0u && frame_ > it->second.lastFrame + 2u) {
+        it = vertexBuffers_.erase(it);
+        erasedAny = true;
+      } else if (it->second.ssbo != 0u && ssboEvicted < 8u && frame_ > it->second.lastFrame + 300u) {
         DeleteVertexBufferGl(it->second);
         it = vertexBuffers_.erase(it);
-        ++evicted;
+        ++ssboEvicted;
+        erasedAny = true;
       } else {
         ++it;
       }
     }
-    if (evicted > 0) ClearVbL1();
+    if (erasedAny) ClearVbL1();
   }
-  if ((frame_ & 31u) == 0u && indexBuffers_.size() > 256u) {
-    uint32_t evicted = 0;
-    for (auto it = indexBuffers_.begin(); it != indexBuffers_.end() && evicted < 4u;) {
-      if (frame_ > it->second.lastFrame + 180u) {
-        if (it->second.ebo) glDeleteBuffers(1, &it->second.ebo);
+  if ((frame_ & 7u) == 0u && indexBuffers_.size() > 512u) {
+    // Reclaim transient unpromoted probe entries (ebo == 0, unused for >2 frames) every 8 frames
+    // so dynamic camera-sorted index draws never bloat indexBuffers_ past 4096 and cause O(N^2)
+    // eviction sweeps! Also evict old unused static EBOs (>180 frames) gently.
+    bool erasedAny = false;
+    uint32_t eboEvicted = 0;
+    for (auto it = indexBuffers_.begin(); it != indexBuffers_.end();) {
+      if (it->second.ebo == 0u && frame_ > it->second.lastFrame + 2u) {
         it = indexBuffers_.erase(it);
-        ++evicted;
+        erasedAny = true;
+      } else if (it->second.ebo != 0u && eboEvicted < 8u && frame_ > it->second.lastFrame + 180u) {
+        glDeleteBuffers(1, &it->second.ebo);
+        it = indexBuffers_.erase(it);
+        ++eboEvicted;
+        erasedAny = true;
       } else {
         ++it;
       }
     }
-    if (evicted > 0) ClearIbL1();
+    if (erasedAny) ClearIbL1();
   }
   if ((frame_ & 127u) == 0u) {
     if (textures_.size() > 256u) {
@@ -2140,18 +2153,26 @@ GLuint Gles3Resources::VertexBufferFor(uint32_t address, uint32_t bytes, size_t&
 
   // Hard cap live SSBO/TBO count so rapid ring-buffer sub-allocations never exhaust mmap slots,
   // while NEVER evicting active static level meshes used on frame_ or frame_ - 1!
+  // Rate-limit the full sweep to at most once per frame to guarantee O(1) insert (never O(N^2)).
   if (vertexBuffers_.size() >= 4096u) {
-    bool erasedAny = false;
-    for (auto vit = vertexBuffers_.begin(); vit != vertexBuffers_.end();) {
-      if (vit->second.lastFrame + 2u < frame_) {
-        RecycleVertexBufferGl(vit->second, frame_ >= vit->second.lastFrame + 6u);
-        vit = vertexBuffers_.erase(vit);
-        erasedAny = true;
-      } else {
-        ++vit;
+    if (vbEvictFrame_ != frame_) {
+      vbEvictFrame_ = frame_;
+      bool erasedAny = false;
+      for (auto vit = vertexBuffers_.begin(); vit != vertexBuffers_.end();) {
+        if (vit->second.lastFrame + 2u < frame_ ||
+            (vit->second.ssbo == 0u && vit->second.lastFrame < frame_)) {
+          RecycleVertexBufferGl(vit->second, frame_ >= vit->second.lastFrame + 6u);
+          vit = vertexBuffers_.erase(vit);
+          erasedAny = true;
+        } else {
+          ++vit;
+        }
       }
+      if (erasedAny) ClearVbL1();
     }
-    if (erasedAny) ClearVbL1();
+    if (vertexBuffers_.size() >= 4096u && ringUsable && size <= vbRingSize_ / 4u) {
+      return allocVbRing(ptr, size);
+    }
   }
 
   VertexBuffer& vb = vertexBuffers_[key];
@@ -2316,18 +2337,27 @@ GLuint Gles3Resources::StaticIndexBufferFor(uint32_t address, uint32_t count, bo
     return 0;
   }
 
+  // Rate-limit emergency sweep to at most once per frame to prevent O(N^2) meltdown when
+  // moving the camera spawns many transient dynamic index buffers per frame.
   if (indexBuffers_.size() >= 4096u) {
-    bool erasedAny = false;
-    for (auto iit = indexBuffers_.begin(); iit != indexBuffers_.end();) {
-      if (iit->second.lastFrame + 30u < frame_) {
-        if (iit->second.ebo) glDeleteBuffers(1, &iit->second.ebo);
-        iit = indexBuffers_.erase(iit);
-        erasedAny = true;
-      } else {
-        ++iit;
+    if (ibEvictFrame_ != frame_) {
+      ibEvictFrame_ = frame_;
+      bool erasedAny = false;
+      for (auto iit = indexBuffers_.begin(); iit != indexBuffers_.end();) {
+        if ((iit->second.ebo == 0u && iit->second.lastFrame < frame_) ||
+            (iit->second.lastFrame + 16u < frame_)) {
+          if (iit->second.ebo) glDeleteBuffers(1, &iit->second.ebo);
+          iit = indexBuffers_.erase(iit);
+          erasedAny = true;
+        } else {
+          ++iit;
+        }
       }
+      if (erasedAny) ClearIbL1();
     }
-    if (erasedAny) ClearIbL1();
+    if (indexBuffers_.size() >= 4096u) {
+      return 0;
+    }
   }
 
   StaticIndexBuffer& ib = indexBuffers_[key];
