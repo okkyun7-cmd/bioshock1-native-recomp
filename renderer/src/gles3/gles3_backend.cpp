@@ -2018,6 +2018,66 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
     }
   }
 
+  // Fast zero-copy 16-bit dynamic index streaming directly into persistent 32MB indexBufPtr_:
+  // eliminates scratchIdx_ allocation, halves write-combined GPU memory writes, and avoids
+  // glClientWaitSync stalls when rotating the camera over dynamically sorted meshes!
+  if (dmaIndexed && !wideIndices && !convertQuads && !convertFan && !convertLineLoop &&
+      indexBufPtr_) {
+    const size_t idxBytes16 = static_cast<size_t>(indexCount) * 2u;
+    if (idxBytes16 <= indexBufCap_ / 2u) {
+      const uint8_t* ptr = resources_.PhysicalPtr(indexBase & kPhysicalMask, idxBytes16);
+      if (!ptr) return false;
+      if (lastEbo_ != indexBuf_) {
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indexBuf_);
+        lastEbo_ = indexBuf_;
+      }
+      const size_t halfSize = indexBufCap_ / 2u;
+      const size_t halfEnd = indexHalf_ ? indexBufCap_ : halfSize;
+      if (indexRingOffset_ + idxBytes16 > halfEnd) {
+        if (indexHalfFence_[indexHalf_]) glDeleteSync(indexHalfFence_[indexHalf_]);
+        indexHalfFence_[indexHalf_] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        indexHalf_ ^= 1;
+        if (indexHalfFence_[indexHalf_]) {
+          glClientWaitSync(indexHalfFence_[indexHalf_], GL_SYNC_FLUSH_COMMANDS_BIT, 500000000ULL);
+          glDeleteSync(indexHalfFence_[indexHalf_]);
+          indexHalfFence_[indexHalf_] = nullptr;
+        }
+        indexRingOffset_ = indexHalf_ ? halfSize : 0u;
+      }
+      const size_t idxOff = indexRingOffset_;
+      uint16_t* __restrict dst16 = reinterpret_cast<uint16_t*>(indexBufPtr_ + idxOff);
+      const uint16_t* __restrict src16 = reinterpret_cast<const uint16_t*>(ptr);
+      if (resetEnabled) {
+        const uint16_t reset = static_cast<uint16_t>(regs[kRegResetIndex] & 0xFFFFu);
+        for (uint32_t i = 0; i < indexCount; ++i) {
+          const uint16_t idx = ByteSwap16(src16[i]);
+          dst16[i] = (idx == reset) ? 0xFFFFu : idx;
+        }
+      } else {
+        for (uint32_t i = 0; i < indexCount; ++i) {
+          dst16[i] = ByteSwap16(src16[i]);
+        }
+      }
+      indexRingOffset_ = (idxOff + idxBytes16 + 15u) & ~15u;
+      const double dbTFb = sampleBreak ? sampleNowMs() : 0.0;
+      if (sampleBreak) drawBreak_.fbIdxMs += (dbTFb - dbTProg) * 32.0;
+      const auto* idxPtr = reinterpret_cast<const void*>(static_cast<uintptr_t>(idxOff));
+      if (baseVertex != 0) {
+        glDrawElementsBaseVertex(glTopo, static_cast<GLsizei>(indexCount), GL_UNSIGNED_SHORT,
+                                 idxPtr, baseVertex);
+      } else {
+        glDrawElements(glTopo, static_cast<GLsizei>(indexCount), GL_UNSIGNED_SHORT, idxPtr);
+      }
+      if (sampleBreak) {
+        const double tEnd = sampleNowMs();
+        drawBreak_.glDrawMs += (tEnd - dbTFb) * 32.0;
+        drawBreak_.callMs += (tEnd - dbT4) * 32.0;
+        drawBreak_.fallbackDraws += 32u;
+      }
+      return true;
+    }
+  }
+
   // Build 32-bit index stream for indexed draws / quad / fan / line-loop expansion
   scratchIdx_.resize(indexCount);
   if (dmaIndexed) {

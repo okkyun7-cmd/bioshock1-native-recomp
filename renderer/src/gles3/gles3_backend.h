@@ -160,7 +160,7 @@ class Gles3Backend {
   GLuint uboPresent_ = 0;
   GLuint indexBuf_ = 0;
   uint8_t* indexBufPtr_ = nullptr;
-  size_t indexBufCap_ = 4u * 1024u * 1024u;
+  size_t indexBufCap_ = 32u * 1024u * 1024u;
   size_t indexRingOffset_ = 0;
   GLsync indexHalfFence_[2] = {nullptr, nullptr};
   int indexHalf_ = 0;

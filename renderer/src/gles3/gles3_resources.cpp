@@ -2208,6 +2208,10 @@ GLuint Gles3Resources::StaticIndexBufferFor(uint32_t address, uint32_t count, bo
   StaticIndexBuffer* foundIb = nullptr;
   if (ibL1_[ibL1Slot].ptr && ibL1_[ibL1Slot].key == key) {
     foundIb = ibL1_[ibL1Slot].ptr;
+    if (foundIb->ebo == 0u && frame_ <= foundIb->volatileUntilFrame) {
+      foundIb->lastFrame = frame_;
+      return 0;
+    }
     if (foundIb->ebo && foundIb->watchArmed && watch_) {
       const uint32_t curSeq =
           (curWriteSeq != 0u) ? curWriteSeq : writeSeq_.load(std::memory_order_acquire);
@@ -2252,17 +2256,20 @@ GLuint Gles3Resources::StaticIndexBufferFor(uint32_t address, uint32_t count, bo
           ib.ebo = 0;
           ib.fingerprint = fp;
           ib.stableCount = 0;
+          ib.volatileUntilFrame = frame_ + 120u;
           return 0;
         }
       }
       return ib.ebo;
     }
+    if (frame_ <= ib.volatileUntilFrame) return 0;
     if (ib.lastCheckedFrame != frame_) {
       ib.lastCheckedFrame = frame_;
       const uint64_t fp = Fingerprint(ptr, rawBytes);
       if (fp != ib.fingerprint) {
         ib.fingerprint = fp;
         ib.stableCount = 0;
+        ib.volatileUntilFrame = frame_ + 120u;
         return 0;
       }
       if (++ib.stableCount < 2u) return 0;
