@@ -502,7 +502,7 @@ bool Gles3Backend::BeginFrame(uint64_t frame) {
   gpuProfActive_ = false;
   resolveDumpActive_ = false;
   frameResolves_ = 0;
-  sampleDrawBreak_ = ((frame & 31u) == 0u);
+  sampleDrawBreak_ = false;
   lastResolveKey_ = ResolveKey{};
   drawsSinceResolve_ = 0;
   lastResolveDestBase_ = 0;
@@ -517,24 +517,6 @@ bool Gles3Backend::BeginFrame(uint64_t frame) {
   pendingResolve_.valid = false;
   SetShadingRate(0x96A6u);
   std::memset(boundVbTex_, 0, sizeof(boundVbTex_));
-  if (diagFile_) {
-    std::fclose(static_cast<FILE*>(diagFile_));
-    diagFile_ = nullptr;
-  }
-  if ((frame % 30u) == 0u) {
-    static constexpr const char* kTrigPath = "/sdcard/Android/data/com.bioshock1.recomp/files/bs1_dump.trig";
-    static constexpr const char* kOutPath = "/sdcard/Android/data/com.bioshock1.recomp/files/bs1_frame.txt";
-    if (access(kTrigPath, F_OK) == 0) {
-      unlink(kTrigPath);
-      FILE* fp = std::fopen(kOutPath, "w");
-      if (fp) {
-        diagFile_ = fp;
-        diagDrawIdx_ = 0;
-        std::fprintf(fp, "=== BS1-FRAME-DUMP frame=%llu ===\n",
-                     static_cast<unsigned long long>(frame));
-      }
-    }
-  }
   if ((frame & 127u) == 0u) {
     // Match textures_ periodic eviction cadence so TexSlotCache::hwSwizzlePtr can never dangle.
     ++resolveGen_;
@@ -1631,87 +1613,6 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
     }
   }
 
-  if (diagFile_) {
-    FILE* fp = static_cast<FILE*>(diagFile_);
-    ++diagDrawIdx_;
-    std::fprintf(
-        fp,
-        "DRAW #%u prim=%u idx=%u rect=%d ci0=0x%x(fmt=0x%x) bc0=0x%08x dc=0x%08x st=%08x cm=0x%x "
-        "vte=0x%x dOnly=%d vs=%016llx ps=%016llx\n",
-        diagDrawIdx_, primitive, indexCount, rectangles ? 1 : 0, colorInfos[0],
-        primaryColor ? static_cast<unsigned>(primaryColor->internalFormat) : 0u,
-        blendControls[0], depthControl, stencilRef, colorMask, vteFlags, depthOnly ? 1 : 0,
-        static_cast<unsigned long long>(vs->hash),
-        static_cast<unsigned long long>(psH ? ps->hash : 0ull));
-    if (psH) {
-      for (const XenosGlsl::TextureFetch& fetch : ps->textureFetches) {
-        if (fetch.slot >= 32u) continue;
-        const uint32_t fb = kRegFetchConstants + fetch.slot * 6u;
-        const uint32_t w0 = regs[fb + 0];
-        const uint32_t w1 = regs[fb + 1];
-        const uint32_t w2 = regs[fb + 2];
-        const uint32_t w3 = regs[fb + 3];
-        const uint32_t w5 = regs[fb + 5];
-        const auto* rs = resources_.ResolvedAt(w1 & 0xFFFFF000u);
-        std::fprintf(
-            fp,
-            "  TEX s=%u dim=%u/%u base=0x%08x fmt=%u %ux%u sw=0x%03x sgn=0x%02x res=%d isD=%d "
-            "sc=(%.3f,%.3f,%.3f,%.3f) bi=(%.2f,%.2f,%.2f,%.2f) fl=0x%x\n",
-            fetch.slot, fetch.dimension, (w5 >> 9) & 3u, w1 & 0xFFFFF000u, w1 & 0x3Fu,
-            (w2 & 0x1FFFu) + 1u, ((w2 >> 13) & 0x1FFFu) + 1u, (w3 >> 1) & 0xFFFu,
-            (w0 >> 2) & 0xFFu, rs ? 1 : 0, (rs && rs->isDepth) ? 1 : 0,
-            drawConst_.texScale[fetch.slot][0], drawConst_.texScale[fetch.slot][1],
-            drawConst_.texScale[fetch.slot][2], drawConst_.texScale[fetch.slot][3],
-            drawConst_.texBias[fetch.slot][0], drawConst_.texBias[fetch.slot][1],
-            drawConst_.texBias[fetch.slot][2], drawConst_.texBias[fetch.slot][3],
-            drawConst_.texFlags[fetch.slot >> 2u][fetch.slot & 3u]);
-      }
-      bool hasResColor = false, hasResDepth = false;
-      for (const XenosGlsl::TextureFetch& fetch : ps->textureFetches) {
-        if (fetch.slot >= 32u) continue;
-        const uint32_t w1 = regs[kRegFetchConstants + fetch.slot * 6u + 1u];
-        const auto* rs = resources_.ResolvedAt(w1 & 0xFFFFF000u);
-        if (rs) {
-          if (rs->isDepth) hasResDepth = true;
-          else hasResColor = true;
-        }
-      }
-      const bool isWaterPuddle = (hasResColor && hasResDepth);
-      if (blendControls[0] != 0x00010001u || rectangles || isWaterPuddle) {
-        const size_t maxC = isWaterPuddle ? 32u : 8u;
-        const size_t n = ps->constantMap.empty() ? maxC : std::min<size_t>(ps->constantMap.size(), maxC);
-        for (size_t ci = 0; ci < n; ++ci) {
-          const uint32_t regIdx = ps->constantMap.empty() ? static_cast<uint32_t>(ci) : ps->constantMap[ci];
-          const float* fv = reinterpret_cast<const float*>(&regs[kRegPixelConstants + regIdx * 4u]);
-          std::fprintf(fp, "  PC[%u]=(%.4g,%.4g,%.4g,%.4g)", regIdx, fv[0], fv[1], fv[2], fv[3]);
-        }
-        if (n > 0) std::fprintf(fp, "\n");
-      }
-      if (isWaterPuddle) {
-        static uint64_t s_dumpedPs[16] = {};
-        static uint32_t s_dumpedCount = 0;
-        bool seen = false;
-        for (uint32_t di = 0; di < s_dumpedCount; ++di) {
-          if (s_dumpedPs[di] == ps->hash) { seen = true; break; }
-        }
-        if (!seen && s_dumpedCount < 16u) {
-          s_dumpedPs[s_dumpedCount++] = ps->hash;
-          FILE* sfp = std::fopen("/sdcard/Android/data/com.bioshock1.recomp/files/bs1_water_ps.txt",
-                                 s_dumpedCount == 1u ? "w" : "a");
-          if (sfp) {
-            if (s_dumpedCount == 1u) {
-              std::fprintf(sfp, "=== VS %016llx ===\n%s\n",
-                           static_cast<unsigned long long>(vs->hash), vs->glslSource.c_str());
-            }
-            std::fprintf(sfp, "=== PS %016llx ===\n%s\n",
-                         static_cast<unsigned long long>(ps->hash), ps->glslSource.c_str());
-            std::fclose(sfp);
-          }
-        }
-      }
-    }
-  }
-
   const double dbT2 = sampleBreak ? sampleNowMs() : 0.0;
   if (sampleBreak) drawBreak_.texMs += (dbT2 - dbT1) * 32.0;
 
@@ -2545,17 +2446,6 @@ bool Gles3Backend::ExecuteResolve(const uint32_t* regs) {
         const bool needShaderClamp =
             !fromDepth && clampModeI != 0u && (dstFmt == GL_RGBA16F || expBias != 0);
         const bool canDirectCopy = boundsOk && !needShaderClamp;
-        if (diagFile_) {
-          std::fprintf(static_cast<FILE*>(diagFile_),
-                       "RESOLVE #%u fromD=%d src=%ux%u(fmt=0x%x) dst=0x%08x dstInfo=0x%08x "
-                       "exp=%d clamp=%u direct=%d clr=%d/%d draws=%u "
-                       "tl=(%u,%u) br=(%u,%u) copy=(%d,%d)+%ux%u->(%d,%d) in %ux%u woff=0x%x pitch=0x%x\n",
-                       frameResolves_ + 1u, fromDepth ? 1 : 0, srcW, srcH,
-                       static_cast<unsigned>(dstFmt), destBase, destInfo, expBias, clampModeI,
-                       canDirectCopy ? 1 : 0, colorClear ? 1 : 0, depthClear ? 1 : 0,
-                       drawsBeforeResolve, x0, y0, x1, y1, srcX0, srcY0, copyW, copyH, dstX, dstY,
-                       dst->width, dst->height, winOff, destPitchReg);
-        }
 
         // If this exact (srcTex, srcX0, srcY0, copyW, copyH) was ALREADY copied into dst->tex
         // and srcTex has received zero draws/clears since then (e.g. #49 after 19 bloom draws into
