@@ -123,35 +123,22 @@ void PinRenderThreadToFastCores() {
   }
   if (numCpus <= 1 || maxFreq == 0 || maxFreq == minFreq) return;
 
-  // Count how many cores share the absolute highest frequency (e.g. RP Duo 1+4+3 has 1 Prime core
-  // cpu7 + 4 Big cores cpu3..6 + 3 LITTLE cores cpu0..2). Pinning BS1-GLES3 exclusively to the
-  // Prime core keeps it off the 3 slow LITTLE cores AND isolates its L2 cache from the 4 PPC guest
-  // CPU threads on the Big cluster!
-  int primeCount = 0;
-  int primeCpu = -1;
-  for (int c = 0; c < numCpus; ++c) {
-    if (freqs[c] == maxFreq) {
-      ++primeCount;
-      primeCpu = c;
-    }
-  }
+  // Pin BS1-GLES3 to the fast Big+Prime cluster (all cores faster than minFreq, e.g. RP Duo's
+  // 5x Cortex-A720 cpu3..7), keeping it strictly off slow LITTLE cores (cpu0..2) while allowing
+  // the scheduler & ADPF to balance BS1-GLES3 alongside the heavy guest CPU threads without
+  // starving them off the Prime core.
   cpu_set_t mask;
   CPU_ZERO(&mask);
-  if (primeCount == 1 && primeCpu >= 0) {
-    CPU_SET(primeCpu, &mask);
-  } else {
-    for (int c = 0; c < numCpus; ++c) {
-      if (freqs[c] > minFreq) CPU_SET(c, &mask);
+  int fastCount = 0;
+  for (int c = 0; c < numCpus; ++c) {
+    if (freqs[c] > minFreq) {
+      CPU_SET(c, &mask);
+      ++fastCount;
     }
   }
-  if (sched_setaffinity(0, sizeof(mask), &mask) == 0) {
-    if (primeCount == 1 && primeCpu >= 0) {
-      GLESLOG("RP-DUO-OPT: pinned BS1-GLES3 to prime core cpu%d (maxFreq=%u kHz, minFreq=%u kHz)",
-              primeCpu, maxFreq, minFreq);
-    } else {
-      GLESLOG("RP-DUO-OPT: pinned BS1-GLES3 to fast cores (>%u kHz, maxFreq=%u kHz)",
-              minFreq, maxFreq);
-    }
+  if (fastCount > 0 && sched_setaffinity(0, sizeof(mask), &mask) == 0) {
+    GLESLOG("RP-DUO-OPT: pinned BS1-GLES3 to %d fast cores (>%u kHz, maxFreq=%u kHz)",
+            fastCount, minFreq, maxFreq);
   }
 }
 
@@ -327,8 +314,13 @@ rex::u32 CustomXenosGraphicsDriver::ReadRegister(rex::u32 index) {
 void CustomXenosGraphicsDriver::WriteRegister(rex::u32 index, rex::u32 value) {
   using Reg = rex::xenos::Register;
   if (index == static_cast<uint32_t>(Reg::CP_RB_WPTR)) {
-    writeIndex_.store(value, std::memory_order_release);
-    ringCv_.notify_all();
+    // Hold ringMutex_ across the store so WorkerLoop's ringCv_.wait_for can never miss a wakeup
+    // (previously caused 8ms sleep stalls whenever BS1-GLES3 outran the guest CPU!).
+    {
+      std::lock_guard lock(ringMutex_);
+      writeIndex_.store(value, std::memory_order_release);
+    }
+    ringCv_.notify_one();
     return;
   }
   if (index >= registers_.size()) return;
@@ -472,9 +464,9 @@ void CustomXenosGraphicsDriver::LoadShaderMicrocode(bool pixel, const uint8_t* b
 
 void CustomXenosGraphicsDriver::WorkerLoop(std::stop_token stop) {
   pthread_setname_np(pthread_self(), "BS1-GLES3");
-  // Keep or raise priority (never downgrade below inherited -10 on Android game threads).
-  if (getpriority(PRIO_PROCESS, 0) > -16) {
-    setpriority(PRIO_PROCESS, 0, -16);
+  // Keep inherited -10 nice (matching Android game threads; avoid -16 which starves guest CPU).
+  if (getpriority(PRIO_PROCESS, 0) > -10) {
+    setpriority(PRIO_PROCESS, 0, -10);
   }
   PinRenderThreadToFastCores();
   g_adpfSession.Init(16666667LL);
@@ -491,9 +483,9 @@ void CustomXenosGraphicsDriver::WorkerLoop(std::stop_token stop) {
   uint32_t accBatches = 0;
 
   while (!stop.stop_requested()) {
-    uint32_t wptr = 0;
-    uint32_t ringSize = 0;
-    {
+    uint32_t wptr = writeIndex_.load(std::memory_order_acquire);
+    uint32_t ringSize = ringSizeBytes_;
+    if (ringSize == 0 || wptr == 0xBAADF00Du || wptr == readIndex_) {
       std::unique_lock lock(ringMutex_);
       ringCv_.wait_for(lock, std::chrono::milliseconds(8), [&]() {
         if (stopping_ || stop.stop_requested()) return true;
