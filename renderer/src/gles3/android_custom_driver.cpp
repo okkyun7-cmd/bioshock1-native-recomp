@@ -364,7 +364,10 @@ void CustomXenosGraphicsDriver::LoadShaderMicrocode(bool pixel, const uint8_t* b
 
 void CustomXenosGraphicsDriver::WorkerLoop(std::stop_token stop) {
   pthread_setname_np(pthread_self(), "BS1-GLES3");
-  setpriority(PRIO_PROCESS, 0, -4);
+  // Keep or raise priority (never downgrade below inherited -10 on Android game threads).
+  if (getpriority(PRIO_PROCESS, 0) > -16) {
+    setpriority(PRIO_PROCESS, 0, -16);
+  }
   if (!backend_.EnsureInitialized(memory_, watch_)) {
     GLESERR("Gles3Backend failed to initialize on GPU worker thread!");
     return;
@@ -458,7 +461,20 @@ uint32_t CustomXenosGraphicsDriver::ExecutePrimaryBuffer(uint32_t readIndex, uin
 void CustomXenosGraphicsDriver::ExecuteIndirectBuffer(uint32_t physAddr, uint32_t dwordCount,
                                                       std::stop_token stop) {
   if (!memory_ || dwordCount == 0) return;
-  auto span = memory_->GetReadOnlyPhysicalSpan({physAddr & kPhysicalMask, dwordCount * 4u});
+  const uint32_t addr = physAddr & kPhysicalMask;
+  const uint8_t* dataPtr = backend_.Resources().PhysicalPtr(addr, static_cast<size_t>(dwordCount) * 4u);
+  if (dataPtr) {
+    DwordReader reader;
+    reader.base = dataPtr;
+    reader.capacityDwords = dwordCount;
+    reader.readIndex = 0;
+    reader.remainingDwords = dwordCount;
+    while (!reader.Empty() && !stop.stop_requested()) {
+      if (!ExecutePacket(reader, stop)) break;
+    }
+    return;
+  }
+  auto span = memory_->GetReadOnlyPhysicalSpan({addr, dwordCount * 4u});
   if (!span) return;
   DwordReader reader;
   reader.base = reinterpret_cast<const uint8_t*>(span->data());
@@ -520,7 +536,7 @@ bool CustomXenosGraphicsDriver::ExecuteDrawPacket(DwordReader& reader, uint32_t 
   if (countRemaining == 0) return false;
   const uint32_t initiator = reader.ReadSwap();
   --countRemaining;
-  WriteRegister(static_cast<uint32_t>(rex::xenos::Register::VGT_DRAW_INITIATOR), initiator);
+  registers_[static_cast<uint32_t>(rex::xenos::Register::VGT_DRAW_INITIATOR)] = initiator;
 
   const uint32_t sourceSelect = (initiator >> 6) & 3u;
   uint32_t indexBase = 0;
@@ -528,8 +544,8 @@ bool CustomXenosGraphicsDriver::ExecuteDrawPacket(DwordReader& reader, uint32_t 
     const uint32_t dmaBase = reader.ReadSwap();
     const uint32_t dmaSize = reader.ReadSwap();
     countRemaining -= 2;
-    WriteRegister(static_cast<uint32_t>(rex::xenos::Register::VGT_DMA_BASE), dmaBase);
-    WriteRegister(static_cast<uint32_t>(rex::xenos::Register::VGT_DMA_SIZE), dmaSize);
+    registers_[static_cast<uint32_t>(rex::xenos::Register::VGT_DMA_BASE)] = dmaBase;
+    registers_[static_cast<uint32_t>(rex::xenos::Register::VGT_DMA_SIZE)] = dmaSize;
     const bool wide = ((initiator >> 11) & 1u) != 0;
     indexBase = dmaBase & ~(wide ? 3u : 1u);
   }
@@ -944,7 +960,19 @@ bool CustomXenosGraphicsDriver::ExecuteType3(DwordReader& reader, uint32_t packe
       else if (kind == 4) base = 0x2000u;
       else return true;
       if (memory_ && sizeDwords > 0) {
-        if (auto span = memory_->GetReadOnlyPhysicalSpan({addr, sizeDwords * 4u})) {
+        const uint8_t* rawPtr =
+            backend_.Resources().PhysicalPtr(addr, static_cast<size_t>(sizeDwords) * 4u);
+        if (rawPtr) {
+          const auto* src = reinterpret_cast<const uint32_t*>(rawPtr);
+          const uint32_t dst = base + index;
+          if (dst + sizeDwords <= registers_.size()) {
+            uint32_t* out = &registers_[dst];
+            for (uint32_t i = 0; i < sizeDwords; ++i) out[i] = ByteSwap32(src[i]);
+            MarkRegsWritten(dst, sizeDwords);
+          } else {
+            for (uint32_t i = 0; i < sizeDwords; ++i) WriteRegister(dst + i, ByteSwap32(src[i]));
+          }
+        } else if (auto span = memory_->GetReadOnlyPhysicalSpan({addr, sizeDwords * 4u})) {
           const auto* src = reinterpret_cast<const uint32_t*>(span->data());
           const uint32_t dst = base + index;
           if (dst + sizeDwords <= registers_.size()) {

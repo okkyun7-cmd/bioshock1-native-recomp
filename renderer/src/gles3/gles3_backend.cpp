@@ -901,22 +901,25 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
   const Gles3Resources::ColorTarget* boundColors[4] = {};
   uint32_t colorCount = 0;
   const Gles3Resources::ColorTarget* primaryColor = nullptr;
-  for (uint32_t i = 0; i < 4 && !depthOnly; ++i) {
-    if (((ps->colourTargets >> i) & 1u) == 0) continue;
-    if (((colorMask >> (i * 4)) & 0xFu) == 0) continue;
-    const Gles3Resources::ColorTarget* ct =
-        isRectClear ? resources_.PrimaryColorTargetAt(colorInfos[i], pitch, msaa) : nullptr;
-    if (!ct) ct = resources_.ColorTargetFor(colorInfos[i], surfaceInfo);
-    if (!ct || !ct->tex) continue;
-    bool dup = false;
-    for (uint32_t j = 0; j < i; ++j) {
-      if (colorTex[j] == ct->tex) { dup = true; break; }
+  if (!depthOnly) {
+    const uint32_t rtMask = ps->colourTargets & 0xFu;
+    for (uint32_t i = 0; i < 4 && (rtMask >> i) != 0u; ++i) {
+      if (((rtMask >> i) & 1u) == 0) continue;
+      if (((colorMask >> (i * 4)) & 0xFu) == 0) continue;
+      const Gles3Resources::ColorTarget* ct =
+          isRectClear ? resources_.PrimaryColorTargetAt(colorInfos[i], pitch, msaa) : nullptr;
+      if (!ct) ct = resources_.ColorTargetFor(colorInfos[i], surfaceInfo);
+      if (!ct || !ct->tex) continue;
+      bool dup = false;
+      for (uint32_t j = 0; j < i; ++j) {
+        if (colorTex[j] == ct->tex) { dup = true; break; }
+      }
+      if (dup) continue;
+      colorTex[i] = ct->tex;
+      boundColors[i] = ct;
+      colorCount = i + 1;
+      if (!primaryColor) primaryColor = ct;
     }
-    if (dup) continue;
-    colorTex[i] = ct->tex;
-    boundColors[i] = ct;
-    colorCount = i + 1;
-    if (!primaryColor) primaryColor = ct;
   }
 
   GLuint depthTex = 0;
@@ -1325,7 +1328,7 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
              (sc.watchArmed &&
               resources_.IsRangeCleanWithSeq(sc.physAddr, sc.byteSize, sc.writeSeq, curWriteSeq)))) {
           GLuint tex = sc.tex;
-          for (uint32_t c = 0; c < 4; ++c) {
+          for (uint32_t c = 0; c < colorCount; ++c) {
             if (tex && tex == colorTex[c]) {
               tex = sc.isCube ? resources_.WhiteTextureCube() : resources_.WhiteTexture2D();
             }

@@ -65,6 +65,7 @@ class Gles3Resources final : public rex::IPhysicalWriteListener {
     uint8_t clampMode = 0;  // 0 = none, 1 = [0,1], 2 = [-1,1]
     uint32_t lastWriteSeq = 0;
     uint64_t lastFrame = 0;
+    bool watchArmed = false;
     mutable uint32_t hwSwizzle = 0x688u;
     GLuint lastSrcTex = 0;
     uint64_t lastSrcDrawGen = 0;
@@ -334,10 +335,10 @@ class Gles3Resources final : public rex::IPhysicalWriteListener {
     uint64_t key = 0;
     StaticIndexBuffer* ptr = nullptr;
   };
-  TexL1Entry texL1_[256] = {};
+  TexL1Entry texL1_[1024] = {};
   SamplerL1Entry samplerL1_[64] = {};
-  VbL1Entry vbL1_[256] = {};
-  IbL1Entry ibL1_[256] = {};
+  VbL1Entry vbL1_[1024] = {};
+  IbL1Entry ibL1_[1024] = {};
   uint64_t lastColorKey_ = 0;
   ColorTarget* lastColorPtr_ = nullptr;
   uint64_t lastDepthKey_ = 0;

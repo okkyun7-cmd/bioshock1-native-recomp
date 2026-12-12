@@ -996,11 +996,11 @@ bool Gles3Resources::RangeDirtiedSince(uint32_t start, uint32_t end, uint32_t af
   const uint32_t c0 = start >> 16;
   const uint32_t c1 = (clampedEnd - 1u) >> 16;
   for (uint32_t c = c0; c <= c1; ++c) {
-    if (chunkSeq_[c].load(std::memory_order_acquire) <= afterSeq) continue;
+    if (chunkSeq_[c].load(std::memory_order_relaxed) <= afterSeq) continue;
     const uint32_t p0 = std::max(start, c << 16) >> 12;
     const uint32_t p1 = (std::min(clampedEnd, (c + 1u) << 16) - 1u) >> 12;
     for (uint32_t p = p0; p <= p1; ++p) {
-      if (pageSeq_[p].load(std::memory_order_acquire) > afterSeq) return true;
+      if (pageSeq_[p].load(std::memory_order_relaxed) > afterSeq) return true;
     }
   }
   return false;
@@ -1210,8 +1210,11 @@ uint32_t Gles3Resources::RowsForClass(uint32_t pitch, uint32_t cls) const {
 
 bool Gles3Resources::EnsureRows(uint32_t surfaceInfo, uint32_t rows) {
   const uint32_t pitch = surfaceInfo & 0x3FFFu;
-  const uint32_t cls = ((surfaceInfo >> 16) & 3u) != 0 ? 1u : 0u;
   if (pitch == 0 || rows == 0 || rows > 4096u) return false;
+  const uint32_t defaultRows =
+      pitch >= 1024u ? 720u : (pitch <= 160u ? 128u : (pitch <= 320u ? 192u : pitch));
+  if (rows <= defaultRows) return false;
+  const uint32_t cls = ((surfaceInfo >> 16) & 3u) != 0 ? 1u : 0u;
   rows = std::min(rows, 1440u);
   if (rows <= RowsForClass(pitch, cls)) return false;
   const uint32_t aligned = std::min((rows + 63u) & ~63u, 1440u);
@@ -1474,7 +1477,14 @@ Gles3Resources::Resolved* Gles3Resources::ResolvedFor(uint32_t base, uint32_t wi
     if (r.width >= width && r.height >= height && r.internalFormat == internalFormat &&
         r.isDepth == isDepth && r.tex != 0) {
       r.lastFrame = frame_;
-      if (watch_) ArmWatch(addr, 4096u);
+      if (watch_) {
+        const uint32_t curSeq = writeSeq_.load(std::memory_order_acquire);
+        if (!r.watchArmed ||
+            (r.lastWriteSeq != curSeq && RangeDirtiedSince(addr, addr + 4096u, r.lastWriteSeq))) {
+          ArmWatch(addr, 4096u);
+          r.watchArmed = true;
+        }
+      }
       return &r;
     }
     if (r.internalFormat == internalFormat && r.isDepth == isDepth) {
@@ -1512,7 +1522,10 @@ Gles3Resources::Resolved* Gles3Resources::ResolvedFor(uint32_t base, uint32_t wi
   } else if (!isDepth) {
     ClearColorTextureZero(r.tex);
   }
-  if (watch_) ArmWatch(addr, 4096u);
+  if (watch_) {
+    ArmWatch(addr, 4096u);
+    r.watchArmed = true;
+  }
 
   auto [ins, _] = resolved_.insert_or_assign(addr, r);
   RebuildResolvedDepthList();
@@ -1752,7 +1765,7 @@ GLuint Gles3Resources::TextureFor(const uint32_t words[6], uint32_t& widthOut, u
     key = (key ^ kw) * 1099511628211ULL;
   }
 
-  const uint32_t texL1Slot = static_cast<uint32_t>(key ^ (key >> 11) ^ (key >> 22)) & 255u;
+  const uint32_t texL1Slot = static_cast<uint32_t>(key ^ (key >> 10) ^ (key >> 20)) & 1023u;
   GuestTexture* foundTex = nullptr;
   if (texL1_[texL1Slot].ptr && texL1_[texL1Slot].key == key) {
     foundTex = texL1_[texL1Slot].ptr;
@@ -1925,6 +1938,25 @@ GLuint Gles3Resources::VertexBufferFor(uint32_t address, uint32_t bytes, size_t&
   const uint32_t size = std::max<uint32_t>((bytes + 15u) & ~15u, 16u);
   if (phys == 0) return 0;
 
+  // Ultra-fast L1 hit path for watch-armed static SSBO vertex buffers on Adreno:
+  // avoids PhysicalPtr, allocVbRing setup, and NeedsRefresh call when clean!
+  const bool ringUsable = vbRingPtr_ && !useVertexTextureBuffers_;
+  if (!useVertexTextureBuffers_ && size > 256u) {
+    const uint64_t key = static_cast<uint64_t>(phys);
+    const uint32_t l1Slot = static_cast<uint32_t>((key >> 4) ^ (key >> 14) ^ (key >> 24)) & 1023u;
+    VertexBuffer* fvb = vbL1_[l1Slot].ptr;
+    if (fvb && vbL1_[l1Slot].key == key && fvb->ssbo && fvb->watchArmed &&
+        size <= fvb->uploadedBytes && watch_) {
+      const uint32_t curSeq =
+          (curWriteSeq != 0u) ? curWriteSeq : writeSeq_.load(std::memory_order_acquire);
+      if (fvb->uploadSeq == curSeq || !RangeDirtiedSince(phys, phys + fvb->uploadedBytes, fvb->uploadSeq)) {
+        fvb->uploadSeq = curSeq;
+        fvb->lastFrame = frame_;
+        return fvb->ssbo;
+      }
+    }
+  }
+
   const uint8_t* ptr = PhysicalPtr(phys, size);
   if (!ptr) return 0;
 
@@ -1957,7 +1989,6 @@ GLuint Gles3Resources::VertexBufferFor(uint32_t address, uint32_t bytes, size_t&
   // into the persistent coherent SSBO ring on Adreno. Meshes in (256 B .. 8 KB] use 1-frame
   // promotion below so static level meshes are cached in dedicated GPU SSBOs while transient
   // 1-frame guest ring allocations still stream via allocVbRing without glGenBuffers churn!
-  const bool ringUsable = vbRingPtr_ && !useVertexTextureBuffers_;
   if (size <= 256u && ringUsable) {
     return allocVbRing(ptr, size);
   }
@@ -1967,7 +1998,7 @@ GLuint Gles3Resources::VertexBufferFor(uint32_t address, uint32_t bytes, size_t&
   const uint64_t key = useVertexTextureBuffers_
                            ? ((static_cast<uint64_t>(phys) << 24) | ((size >> 4) & 0xFFFFFFu))
                            : static_cast<uint64_t>(phys);
-  const uint32_t l1Slot = static_cast<uint32_t>((key >> 4) ^ (key >> 12) ^ (key >> 20)) & 255u;
+  const uint32_t l1Slot = static_cast<uint32_t>((key >> 4) ^ (key >> 14) ^ (key >> 24)) & 1023u;
   VertexBuffer* foundVb = nullptr;
   if (vbL1_[l1Slot].ptr && vbL1_[l1Slot].key == key) {
     foundVb = vbL1_[l1Slot].ptr;
@@ -2164,25 +2195,35 @@ GLuint Gles3Resources::StaticIndexBufferFor(uint32_t address, uint32_t count, bo
                                             bool resetEnabled, uint32_t resetIdx,
                                             uint32_t curWriteSeq) {
   const uint32_t phys = address & kPhysicalMask;
-  if (phys == 0 || count < 6u) return 0;
+  if (phys == 0 || count < 3u) return 0;
   const uint32_t elemBytes = wide ? 4u : 2u;
   const uint32_t rawBytes = count * elemBytes;
-  const uint8_t* ptr = PhysicalPtr(phys, rawBytes);
-  if (!ptr) return 0;
 
   uint64_t key = 1469598103934665603ULL;
   const uint32_t kWords[4] = {phys, count, (wide ? 1u : 0u) | (resetEnabled ? 2u : 0u),
                               resetEnabled ? resetIdx : 0u};
   for (uint32_t kw : kWords) key = (key ^ kw) * 1099511628211ULL;
 
-  const uint32_t ibL1Slot = static_cast<uint32_t>(key ^ (key >> 11) ^ (key >> 22)) & 255u;
+  const uint32_t ibL1Slot = static_cast<uint32_t>(key ^ (key >> 10) ^ (key >> 20)) & 1023u;
   StaticIndexBuffer* foundIb = nullptr;
   if (ibL1_[ibL1Slot].ptr && ibL1_[ibL1Slot].key == key) {
     foundIb = ibL1_[ibL1Slot].ptr;
+    if (foundIb->ebo && foundIb->watchArmed && watch_) {
+      const uint32_t curSeq =
+          (curWriteSeq != 0u) ? curWriteSeq : writeSeq_.load(std::memory_order_acquire);
+      if (foundIb->uploadSeq == curSeq ||
+          !RangeDirtiedSince(phys, phys + rawBytes, foundIb->uploadSeq)) {
+        foundIb->uploadSeq = curSeq;
+        foundIb->lastFrame = frame_;
+        return foundIb->ebo;
+      }
+    }
   } else if (auto it = indexBuffers_.find(key); it != indexBuffers_.end()) {
     foundIb = &it->second;
     ibL1_[ibL1Slot] = IbL1Entry{key, foundIb};
   }
+  const uint8_t* ptr = PhysicalPtr(phys, rawBytes);
+  if (!ptr) return 0;
   if (foundIb) {
     StaticIndexBuffer& ib = *foundIb;
     const uint64_t prevUsedFrame = ib.lastFrame;
