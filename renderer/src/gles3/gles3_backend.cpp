@@ -2968,13 +2968,6 @@ void Gles3Backend::ExecutePresent(uint32_t fbAddr, uint32_t fbWidth, uint32_t fb
     eglSwapBuffers(display_, surface_);
   }
   g_android_custom_present_count.fetch_add(1, std::memory_order_relaxed);
-  if (diagFile_) {
-    std::fprintf(static_cast<FILE*>(diagFile_), "=== PRESENT fb=0x%08x (%ux%u exp=%d rb=%d) ===\n",
-                 fbAddr, fb->width, fb->height, fb->expBias, fb->rbSwapped ? 1 : 0);
-    std::fclose(static_cast<FILE*>(diagFile_));
-    diagFile_ = nullptr;
-    GLESLOG("BS1-DUMP complete (%u draws written to bs1_frame.txt)", diagDrawIdx_);
-  }
 }
 
 }  // namespace bs1::renderer::gles3
